@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     openai_base_url: str = Field(default="https://api.openai.com/v1")
     openai_models: str = Field(default="gpt-4o-mini")
 
+    # NiceAI (OpenAI-compatible) — placed right after gemini-4-hydrogen
+    niceai_api_key: str = Field(default="")
+    niceai_base_url: str = Field(default="https://api.niceai.rest/v1")
+    niceai_models: str = Field(default="glm-5-3-flash")
+    niceai_enabled: bool = Field(default=True)
+
     # Anthropic Claude
     anthropic_api_key: str = Field(default="")
     anthropic_base_url: str = Field(default="https://api.anthropic.com")
@@ -83,23 +89,52 @@ class Settings(BaseSettings):
 
     @property
     def llm_routes(self) -> list[LLMRoute]:
-        """Build ordered list of LLM routes across configured providers (strongest -> fallback)."""
+        """Build ordered list of LLM routes (gemini-4-hydrogen -> niceai/glm-5-3-flash -> remaining Gemini -> OpenAI -> Anthropic)."""
         routes: list[LLMRoute] = []
         order = [p.strip().lower() for p in self.llm_provider_order.split(",") if p.strip()]
+
+        gemini_models = [m.strip() for m in self.gemini_models.split(",") if m.strip()]
+        niceai_models = [m.strip() for m in self.niceai_models.split(",") if m.strip()]
+
+        def add_gemini(models: list[str]) -> None:
+            for m in models:
+                routes.append(
+                    LLMRoute(
+                        provider="gemini",
+                        base_url=self.gemini_base_url,
+                        api_key=self.gemini_api_key,
+                        model=m,
+                        kind="openai",
+                    )
+                )
+
+        def add_niceai() -> None:
+            if not self.niceai_enabled:
+                return
+            for m in niceai_models:
+                routes.append(
+                    LLMRoute(
+                        provider="niceai",
+                        base_url=self.niceai_base_url,
+                        api_key=self.niceai_api_key or "no-key",
+                        model=m,
+                        kind="openai",
+                    )
+                )
+
+        niceai_added = False
         for provider in order:
             if provider == "gemini" and self.gemini_api_key:
-                for m in self.gemini_models.split(","):
-                    m = m.strip()
-                    if m:
-                        routes.append(
-                            LLMRoute(
-                                provider="gemini",
-                                base_url=self.gemini_base_url,
-                                api_key=self.gemini_api_key,
-                                model=m,
-                                kind="openai",
-                            )
-                        )
+                if gemini_models:
+                    # Put primary Gemini model first, then NiceAI right after gemini-4-hydrogen, then fallback Gemini models
+                    add_gemini(gemini_models[:1])
+                    if "niceai" not in order:
+                        add_niceai()
+                        niceai_added = True
+                    add_gemini(gemini_models[1:])
+            elif provider == "niceai" and not niceai_added:
+                add_niceai()
+                niceai_added = True
             elif provider == "openai" and self.openai_api_key:
                 for m in self.openai_models.split(","):
                     m = m.strip()
@@ -126,4 +161,6 @@ class Settings(BaseSettings):
                                 kind="anthropic",
                             )
                         )
+        if not niceai_added and "niceai" not in order:
+            add_niceai()
         return routes

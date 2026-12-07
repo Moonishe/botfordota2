@@ -50,7 +50,9 @@ def format_repo_change(change: RepoChange) -> str:
         files_preview = "\n\n<b>Файлы:</b>\n" + "\n".join(files_lines) + extra
 
     result = header + files_preview
-    return result[:4090] + ("…" if len(result) > 4090 else "")
+    if len(result) > 4096:
+        return header[:4096]
+    return result
 
 
 class DotaBotApp:
@@ -208,12 +210,13 @@ class DotaBotApp:
             source_url=item.url,
             timestamp=item.date,
         )
-        title_html = f"📣 <b>{html.escape(tr['title_ru'][:220])}</b>\n\n"
-        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route)}</code>" if self.translator.last_used_route else ""
-        link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(item.url)}\">Открыть оригинал</a>"
-        max_summary = max(100, 1020 - len(title_html) - len(link_html))
-        summary_escaped = html.escape(tr["summary_ru"][:max_summary])
-        caption = f"{title_html}{summary_escaped}{link_html}"[:1024]
+        safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
+        title_html = f"📣 <b>{html.escape(tr['title_ru'][:180])}</b>\n\n"
+        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+        link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(safe_url[:240])}\">Открыть оригинал</a>"
+        max_summary = max(0, 1020 - len(title_html) - len(link_html))
+        summary_escaped = html.escape(tr["summary_ru"][:max_summary]) if max_summary > 0 else ""
+        caption = f"{title_html}{summary_escaped}{link_html}"
         msg_key = f"news_{item.gid}"
         msg = await self.bot.send_document(
             chat_id=target_chat_id,
@@ -277,6 +280,9 @@ class DotaBotApp:
         )
 
     async def cmd_status(self, message: Message) -> None:
+        if not self._is_authorized(message):
+            await message.answer("⛔ Недостаточно прав для выполнения этой команды.")
+            return
         commits = self.state.data.get("last_commits", {})
         patches = self.state.data.get("seen_patches", [])
         latest_patch = patches[-1] if patches else "не определён"

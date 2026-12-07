@@ -552,12 +552,13 @@ class HtmlRenderer:
             if timestamp
             else datetime.now().strftime("%d.%m.%Y")
         )
+        safe_url = source_url if source_url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
         template = self.env.from_string(NEWS_TEMPLATE)
         html = template.render(
             title_ru=title_ru,
             subtitle_ru=subtitle_ru,
             body_html_ru=sanitize_news_html(body_html_ru),
-            source_url=source_url,
+            source_url=safe_url,
             date_str=date_str,
         )
         target_dir = self.output_dir / "news"

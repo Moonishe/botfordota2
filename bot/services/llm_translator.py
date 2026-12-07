@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import html
 from html.parser import HTMLParser
 import json
@@ -111,6 +112,7 @@ class LLMTranslator:
         self.settings = settings
         self._route_cooldowns: dict[str, float] = {}
         self.last_used_route: str = ""
+        self._recent_context: deque[tuple[str, str]] = deque(maxlen=8)
 
     @property
     def is_configured(self) -> bool:
@@ -126,18 +128,19 @@ class LLMTranslator:
     def _set_cooldown(self, route: LLMRoute, seconds: float) -> None:
         self._route_cooldowns[self._route_key(route)] = time.monotonic() + seconds
 
-    async def _call_llm(
+    async def _call_llm_validated(
         self,
         session: aiohttp.ClientSession,
         system_prompt: str,
         user_prompt: str,
+        validator: Any,
         max_tokens: int = 4096,
-    ) -> str:
+    ) -> tuple[Any, str]:
+        """Call LLM routes in order, rerouting on HTTP/network errors OR invalid/malformed model output."""
         routes = self.settings.llm_routes
         if not routes:
             raise RuntimeError("No LLM routes configured")
 
-        # Try non-cooldown routes first; if all are on cooldown, try all anyway
         active_routes = [r for r in routes if not self._is_on_cooldown(r)] or routes
         last_exc: Exception | None = None
 
@@ -148,8 +151,11 @@ class LLMTranslator:
                     res = await self._call_anthropic(session, route, system_prompt, user_prompt, max_tokens)
                 else:
                     res = await self._call_openai(session, route, system_prompt, user_prompt, max_tokens)
+                parsed = self._extract_json(res)
+                if not validator(parsed):
+                    raise ValueError(f"LLM output failed validation from {key}")
                 self.last_used_route = key
-                return res
+                return parsed, key
             except aiohttp.ClientResponseError as exc:
                 last_exc = exc
                 cooldown = 600.0 if exc.status in (400, 401, 403, 404) else 90.0
@@ -160,10 +166,10 @@ class LLMTranslator:
                         pass
                 self._set_cooldown(route, cooldown)
                 logger.warning("LLM route %s failed (HTTP %s), rerouting to next model...", key, exc.status)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
                 last_exc = exc
                 self._set_cooldown(route, 60.0)
-                logger.warning("LLM route %s network/timeout error (%s), rerouting to next model...", key, exc)
+                logger.warning("LLM route %s error (%s), rerouting to next model...", key, exc)
 
         assert last_exc is not None
         raise last_exc
@@ -246,32 +252,51 @@ class LLMTranslator:
         session: aiohttp.ClientSession,
         texts: list[str],
         batch_size: int = 35,
+        context_hint: str = "",
     ) -> list[str]:
-        """Translate a list of English patch-note strings to Russian in batches."""
+        """Translate a list of English patch-note strings to Russian in batches with per-call rolling context."""
         if not texts:
             return []
         if not self.is_configured:
             logger.warning("LLM API key is not configured; returning original English strings.")
             return texts
 
+        recent_context: deque[tuple[str, str]] = deque(maxlen=8)
         translated: list[str] = []
         for i in range(0, len(texts), batch_size):
             chunk = texts[i : i + batch_size]
+            context_block = ""
+            if context_hint:
+                context_block += f"Контекст: {context_hint}\n"
+            if recent_context:
+                examples = "\n".join(
+                    f"- {en[:120]} => {ru[:120]}" for en, ru in list(recent_context)[-6:]
+                )
+                context_block += (
+                    "Недавние переведённые строки (придерживайся этого же стиля и терминов):\n"
+                    f"{examples}\n\n"
+                )
+
             prompt = (
+                f"{context_block}"
                 f"Переведи на русский язык следующие {len(chunk)} строк патчноута Dota 2. "
                 f"Верни JSON-массив ровно из {len(chunk)} строк:\n"
                 + json.dumps(chunk, ensure_ascii=False)
             )
             try:
-                raw = await self._call_llm(session, SYSTEM_PROMPT_PATCH, prompt, max_tokens=4096)
-                parsed = self._extract_json(raw)
-                if isinstance(parsed, list) and len(parsed) == len(chunk):
-                    translated.extend(str(x) for x in parsed)
-                else:
-                    logger.warning("LLM batch length mismatch (%s vs %s), keeping originals for chunk.", type(parsed), len(chunk))
-                    translated.extend(chunk)
+                parsed, _ = await self._call_llm_validated(
+                    session,
+                    SYSTEM_PROMPT_PATCH,
+                    prompt,
+                    validator=lambda p, n=len(chunk): isinstance(p, list) and len(p) == n,
+                    max_tokens=4096,
+                )
+                ru_chunk = [str(x) for x in parsed]
+                translated.extend(ru_chunk)
+                for en_s, ru_s in zip(chunk[-6:], ru_chunk[-6:]):
+                    recent_context.append((en_s, ru_s))
             except Exception as exc:
-                logger.exception("LLM translation failed for chunk %d: %s", i, exc)
+                logger.exception("LLM translation failed for chunk %d across all routes: %s", i, exc)
                 translated.extend(chunk)
         return translated
 
@@ -315,8 +340,13 @@ class LLMTranslator:
                     refs.append((note, "note"))
 
         originals = [obj[key] for obj, key in refs]
+        patch_name = str(patch.get("patch_name") or patch.get("patch_number") or "")
         logger.info("Translating %d patch note strings via %d configured LLM routes...", len(originals), len(self.settings.llm_routes))
-        translated = await self.translate_strings_batch(session, originals)
+        translated = await self.translate_strings_batch(
+            session,
+            originals,
+            context_hint=f"Патч Dota 2 {patch_name}".strip(),
+        )
 
         for (obj, key), ru_text in zip(refs, translated):
             obj[key] = ru_text
@@ -343,17 +373,21 @@ class LLMTranslator:
             f"Текст новости:\n{contents[:12000]}"
         )
         try:
-            raw = await self._call_llm(session, SYSTEM_PROMPT_NEWS, prompt, max_tokens=4096)
-            parsed = self._extract_json(raw)
-            if isinstance(parsed, dict) and "body_html_ru" in parsed:
-                return {
-                    "title_ru": str(parsed.get("title_ru", title)),
-                    "subtitle_ru": str(parsed.get("subtitle_ru", "")),
-                    "summary_ru": str(parsed.get("summary_ru", "")),
-                    "body_html_ru": sanitize_news_html(str(parsed.get("body_html_ru", ""))),
-                }
+            parsed, _ = await self._call_llm_validated(
+                session,
+                SYSTEM_PROMPT_NEWS,
+                prompt,
+                validator=lambda p: isinstance(p, dict) and "body_html_ru" in p,
+                max_tokens=4096,
+            )
+            return {
+                "title_ru": str(parsed.get("title_ru", title)),
+                "subtitle_ru": str(parsed.get("subtitle_ru", "")),
+                "summary_ru": str(parsed.get("summary_ru", "")),
+                "body_html_ru": sanitize_news_html(str(parsed.get("body_html_ru", ""))),
+            }
         except Exception as exc:
-            logger.exception("Failed translating news event: %s", exc)
+            logger.exception("Failed translating news event across all routes: %s", exc)
 
         return {
             "title_ru": title,

@@ -68,8 +68,14 @@ async def test_translate_patch_data_with_reroute() -> None:
     with patch.object(translator, "_call_openai", new=AsyncMock(side_effect=fake_call_openai)):
         result = await translator.translate_patch_data(session=None, raw_patch=sample_patch)  # type: ignore[arg-type]
 
-    assert calls == ["gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash"]
-    assert translator.last_used_route == "gemini/gemini-3.8-flash"
+    route_names = [f"{r.provider}/{r.model}" for r in settings.llm_routes]
+    assert route_names[:3] == [
+        "gemini/gemini-4-hydrogen",
+        "niceai/glm-5-3-flash",
+        "gemini/gemini-3.8-flash",
+    ]
+    assert calls == ["gemini/gemini-4-hydrogen", "niceai/glm-5-3-flash"]
+    assert translator.last_used_route == "niceai/glm-5-3-flash"
     assert result["general_notes"][0]["title"] == "Экономика"
     assert result["items"][0]["ability_notes"][0]["note"] == "Перезарядка Blink Dagger увеличена с 15 до 17"
     assert sample_patch["heroes"][0]["hero_notes"][0]["note"] == "Base Armor reduced by 1"
