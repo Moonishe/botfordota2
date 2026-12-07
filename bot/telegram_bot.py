@@ -97,6 +97,7 @@ class DotaBotApp:
         self.router.message.register(self.cmd_status, Command("status"))
         self.router.message.register(self.cmd_check_now, Command("check_now"))
         self.router.message.register(self.cmd_patch, Command("patch", "latest_patch"))
+        self.router.message.register(self.cmd_news, Command("news", "latest_news"))
         self.router.callback_query.register(self.on_feedback, F.data.startswith("fb:"))
 
     def build_feedback_keyboard(self, msg_key: str) -> InlineKeyboardMarkup:
@@ -165,6 +166,29 @@ class DotaBotApp:
             logger.warning("Telegram rate limit editing status (retry_after=%s)", exc.retry_after)
         except Exception as exc:
             logger.debug("Status edit skipped: %s", exc)
+
+    async def _send_document_safe(
+        self,
+        chat_id: str | int,
+        document: FSInputFile,
+        caption: str,
+        reply_markup: InlineKeyboardMarkup,
+    ) -> Message:
+        try:
+            return await self.bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                caption=caption,
+                reply_markup=reply_markup,
+            )
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+            return await self.bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                caption=caption,
+                reply_markup=reply_markup,
+            )
 
     async def process_and_send_patch(
         self,
@@ -248,21 +272,12 @@ class DotaBotApp:
             f"Официальная ссылка: https://www.dota2.com/patches/{p_num}"
         )
         msg_key = f"patch_{patch.patch_number}"
-        try:
-            doc_msg = await self.bot.send_document(
-                chat_id=target_chat_id,
-                document=FSInputFile(html_path),
-                caption=caption,
-                reply_markup=self.build_feedback_keyboard(msg_key),
-            )
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after + 1)
-            doc_msg = await self.bot.send_document(
-                chat_id=target_chat_id,
-                document=FSInputFile(html_path),
-                caption=caption,
-                reply_markup=self.build_feedback_keyboard(msg_key),
-            )
+        doc_msg = await self._send_document_safe(
+            chat_id=target_chat_id,
+            document=FSInputFile(html_path),
+            caption=caption,
+            reply_markup=self.build_feedback_keyboard(msg_key),
+        )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
         await self._edit_status_safe(
@@ -276,6 +291,7 @@ class DotaBotApp:
         session: aiohttp.ClientSession,
         items: list[DotaNewsItem],
         target_chat_id: str | int,
+        pin: bool = True,
     ) -> Path:
         if len(items) == 1:
             item = items[0]
@@ -292,8 +308,11 @@ class DotaBotApp:
             title_html = f"📣 <b>{html.escape(tr['title_ru'][:160].upper())}</b>\n\n"
             route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
             link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(safe_url[:220])}\">Открыть оригинал</a>"
-            max_summary = max(0, 990 - len(title_html) - len(link_html))
-            summary_escaped = html.escape(tr["summary_ru"][:max_summary]) if max_summary > 0 else ""
+            raw_summary = tr["summary_ru"][: max(0, 960 - len(title_html) - len(link_html))]
+            summary_escaped = html.escape(raw_summary) if raw_summary else ""
+            while len(title_html) + len(summary_escaped) + len(link_html) + 45 > 1024 and len(raw_summary) > 20:
+                raw_summary = raw_summary[: int(len(raw_summary) * 0.8)]
+                summary_escaped = html.escape(raw_summary)
             quote_block = f"<blockquote expandable>{summary_escaped}</blockquote>" if summary_escaped else ""
             caption = f"{title_html}{quote_block}{link_html}"
             msg_key = f"news_{item.gid}"
@@ -334,16 +353,20 @@ class DotaBotApp:
                 bullets.append(html.escape(line))
                 used_chars += len(line) + 1
             body_preview = "\n".join(bullets)
+            while len(title_html) + len(body_preview) + len(route_info) + 45 > 1024 and len(bullets) > 1:
+                bullets.pop()
+                body_preview = "\n".join(bullets)
             caption = f"{title_html}<blockquote expandable>{body_preview}</blockquote>{route_info}"
             msg_key = digest_gid
 
-        msg = await self.bot.send_document(
+        msg = await self._send_document_safe(
             chat_id=target_chat_id,
             document=FSInputFile(html_path),
             caption=caption,
             reply_markup=self.build_feedback_keyboard(msg_key),
         )
-        await self._pin_safe(target_chat_id, msg.message_id)
+        if pin:
+            await self._pin_safe(target_chat_id, msg.message_id)
         return html_path
 
     async def run_poll_cycle(self, session: aiohttp.ClientSession) -> dict[str, int]:
@@ -396,7 +419,8 @@ class DotaBotApp:
             "Команды:\n"
             "/status — статус мониторинга\n"
             "/check_now — проверить обновления прямо сейчас\n"
-            "/patch [версия] — перевести и сгенерировать HTML для патча (например <code>/patch 7.42a</code>)"
+            "/patch [версия] — перевести и сгенерировать HTML для патча (например <code>/patch 7.42a</code>)\n"
+            "/news [число] — перевести и опубликовать последние новости с сайта Dota 2 (например <code>/news 2</code>)"
         )
 
     async def cmd_status(self, message: Message) -> None:
@@ -463,6 +487,34 @@ class DotaBotApp:
             target_chat_id=message.chat.id,
             pin=False,
         )
+
+    async def cmd_news(self, message: Message, command: CommandObject) -> None:
+        if not self._is_authorized(message):
+            await message.answer("⛔ Недостаточно прав для выполнения этой команды.")
+            return
+        assert self._http_session is not None
+        arg = (command.args or "").strip()
+        count = int(arg) if arg.isdigit() else 1
+        count = min(max(count, 1), 5)
+
+        status_msg = await message.answer(f"⏳ Загружаю и перевожу последние новости Dota 2 ({count})...")
+        items = await self.dota_monitor.fetch_latest_news(self._http_session, count=count)
+        if not items:
+            await self._edit_status_safe(status_msg, "Не удалось найти официальные новости Dota 2.")
+            return
+
+        await self._edit_status_safe(status_msg, f"🤔 Перевожу {len(items)} новост(ь/и) и собираю HTML-страницу...")
+        try:
+            await self.process_and_send_news_batch(
+                self._http_session,
+                items,
+                target_chat_id=message.chat.id,
+                pin=False,
+            )
+            await self._edit_status_safe(status_msg, "✅ Готово!")
+        except Exception as exc:
+            logger.exception("Failed /news command: %s", exc)
+            await self._edit_status_safe(status_msg, "❌ Не удалось отправить новости, попробуй позже.")
 
     async def _start_health_server(self) -> web.AppRunner | None:
         port_raw = os.environ.get("PORT", "").strip()

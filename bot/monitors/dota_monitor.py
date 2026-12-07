@@ -94,6 +94,33 @@ class DotaMonitor:
 
         return new_patches
 
+    async def fetch_latest_news(self, session: aiohttp.ClientSession, count: int = 1) -> list[DotaNewsItem]:
+        """Fetch latest official Dota 2 news/announcements on demand (for /news command)."""
+        try:
+            data = await self._get_json(session, self.STEAM_NEWS_URL)
+        except Exception as exc:
+            logger.exception("Error fetching latest Steam news: %s", exc)
+            return []
+        items = data.get("appnews", {}).get("newsitems", []) if isinstance(data, dict) else []
+        results: list[DotaNewsItem] = []
+        for item in items:
+            if item.get("feedname") == "steam_community_announcements" or item.get("is_external_url") is False:
+                gid = str(item["gid"])
+                results.append(
+                    DotaNewsItem(
+                        gid=gid,
+                        title=item.get("title", "Dota 2 Update"),
+                        url=item.get("url", f"https://www.dota2.com/newsentry/{gid}"),
+                        author=item.get("author", "Valve"),
+                        contents=item.get("contents", ""),
+                        date=int(item.get("date", 0)),
+                        feedname=item.get("feedname", ""),
+                    )
+                )
+                if len(results) >= count:
+                    break
+        return results
+
     async def poll_news(self, session: aiohttp.ClientSession) -> list[DotaNewsItem]:
         try:
             data = await self._get_json(session, self.STEAM_NEWS_URL)

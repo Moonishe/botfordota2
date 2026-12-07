@@ -8,6 +8,11 @@ logger = logging.getLogger(__name__)
 
 CDN_BASE = "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react"
 
+# Special non-hero unit IDs that Valve occasionally emits in patchnotes.heroes
+SPECIAL_UNITS: dict[int, tuple[str, str]] = {
+    1961: ("lone_druid", "Spirit Bear (Lone Druid)"),
+}
+
 
 @dataclass
 class HeroMeta:
@@ -114,7 +119,10 @@ class DotaAssets:
     def get_hero(self, hero_id: int) -> HeroMeta:
         if hero_id in self.heroes:
             return self.heroes[hero_id]
-        return HeroMeta(hero_id=hero_id, slug="default", name_ru=f"Hero #{hero_id}", primary_attr=0)
+        if hero_id in SPECIAL_UNITS:
+            slug, name_ru = SPECIAL_UNITS[hero_id]
+            return HeroMeta(hero_id=hero_id, slug=slug, name_ru=name_ru, primary_attr=0)
+        return HeroMeta(hero_id=hero_id, slug="default", name_ru=f"Юнит #{hero_id}", primary_attr=0)
 
     def get_item(self, ability_id: int) -> AbilityMeta:
         if ability_id in self.items:
