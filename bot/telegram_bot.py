@@ -1,0 +1,308 @@
+import asyncio
+import html
+import logging
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandObject
+from aiogram.types import FSInputFile, Message
+import aiohttp
+
+from bot.config import Settings
+from bot.monitors.dota_monitor import DotaMonitor, DotaNewsItem, DotaPatch
+from bot.monitors.github_monitor import GitHubMonitor, RepoChange
+from bot.services.dota_assets import DotaAssets
+from bot.services.html_renderer import HtmlRenderer
+from bot.services.llm_translator import LLMTranslator
+from bot.state import StateStore
+
+logger = logging.getLogger(__name__)
+
+
+def format_repo_change(change: RepoChange) -> str:
+    prefix = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ</b>\n" if change.is_major else ""
+    msg_escaped = html.escape(change.message[:600])
+    reason_line = f"\n<b>Причина важности:</b> {html.escape(change.major_reason[:200])}" if change.major_reason else ""
+
+    header = (
+        f"{prefix}"
+        f"{html.escape(change.category_tag)} | <b>{html.escape(change.repo)}</b>\n"
+        f"<pre>{msg_escaped}</pre>\n"
+        f"Изменено файлов: <b>{change.files_changed}</b> | "
+        f"<a href=\"{html.escape(change.html_url)}\">Открыть изменения ({change.short_sha})</a>"
+        f"{reason_line}"
+    )
+
+    files_lines: list[str] = []
+    if change.file_names:
+        for fname in change.file_names[:8]:
+            candidate = f"• <code>{html.escape(fname[:160])}</code>"
+            projected_len = len(header) + len("\n\n<b>Файлы:</b>\n") + sum(len(x) + 1 for x in files_lines) + len(candidate) + 40
+            if projected_len > 3950:
+                break
+            files_lines.append(candidate)
+
+    files_preview = ""
+    if files_lines:
+        extra = f"\n… и ещё {change.files_changed - len(files_lines)}" if change.files_changed > len(files_lines) else ""
+        files_preview = "\n\n<b>Файлы:</b>\n" + "\n".join(files_lines) + extra
+
+    result = header + files_preview
+    return result[:4090] + ("…" if len(result) > 4090 else "")
+
+
+class DotaBotApp:
+    """Coordinates monitors, LLM translation, HTML rendering, and Telegram delivery."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.state = StateStore(settings.state_file)
+        self.github_monitor = GitHubMonitor(
+            repos=settings.repo_list,
+            state=self.state,
+            github_token=settings.github_token,
+            major_files_threshold=settings.major_change_files_threshold,
+        )
+        self.dota_monitor = DotaMonitor(state=self.state)
+        self.assets = DotaAssets()
+        self.translator = LLMTranslator(settings)
+        self.renderer = HtmlRenderer(output_dir=settings.output_dir, assets=self.assets)
+
+        self.bot = Bot(
+            token=settings.telegram_bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+        self.dp = Dispatcher()
+        self.router = Router()
+        self._register_handlers()
+        self.dp.include_router(self.router)
+        self._http_session: aiohttp.ClientSession | None = None
+        self._poll_lock = asyncio.Lock()
+
+    def _is_authorized(self, message: Message) -> bool:
+        admin_ids = self.settings.admin_ids
+        if admin_ids:
+            return bool(message.from_user and message.from_user.id in admin_ids)
+        return str(message.chat.id) == str(self.settings.telegram_chat_id)
+
+    def _register_handlers(self) -> None:
+        self.router.message.register(self.cmd_start, Command("start", "help"))
+        self.router.message.register(self.cmd_status, Command("status"))
+        self.router.message.register(self.cmd_check_now, Command("check_now"))
+        self.router.message.register(self.cmd_patch, Command("patch", "latest_patch"))
+
+    async def _pin_safe(self, chat_id: str | int, message_id: int) -> None:
+        if not self.settings.auto_pin_enabled:
+            return
+        try:
+            await self.bot.pin_chat_message(
+                chat_id=chat_id,
+                message_id=message_id,
+                disable_notification=False,
+            )
+        except Exception as exc:
+            logger.warning("Could not pin message %s in %s: %s", message_id, chat_id, exc)
+
+    async def handle_repo_change(self, change: RepoChange) -> None:
+        text = format_repo_change(change)
+        msg = await self.bot.send_message(
+            chat_id=self.settings.telegram_chat_id,
+            text=text,
+            disable_web_page_preview=True,
+        )
+        if change.is_major:
+            await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
+
+    async def process_and_send_patch(
+        self,
+        session: aiohttp.ClientSession,
+        patch: DotaPatch,
+        target_chat_id: str | int,
+        pin: bool = True,
+    ) -> Path:
+        notice = await self.bot.send_message(
+            chat_id=target_chat_id,
+            text=(
+                f"🔥 <b>Вышел патч Dota 2: {html.escape(patch.patch_name)}!</b>\n"
+                f"Начинаю перевод на русский и генерацию HTML-страницы..."
+            ),
+        )
+        if pin:
+            await self._pin_safe(target_chat_id, notice.message_id)
+
+        await self.assets.ensure_loaded(session)
+        translated = await self.translator.translate_patch_data(session, patch.raw_data)
+        html_path = self.renderer.render_patch(translated)
+
+        heroes_cnt = len(patch.raw_data.get("heroes", []))
+        items_cnt = len(patch.raw_data.get("items", []))
+        caption = (
+            f"📜 <b>Патч {html.escape(patch.patch_name)} (RU)</b>\n"
+            f"Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b>\n"
+            f"Официальная ссылка: https://www.dota2.com/patches/{html.escape(patch.patch_number)}"
+        )[:1024]
+        doc_msg = await self.bot.send_document(
+            chat_id=target_chat_id,
+            document=FSInputFile(html_path),
+            caption=caption,
+        )
+        if pin:
+            await self._pin_safe(target_chat_id, doc_msg.message_id)
+        return html_path
+
+    async def process_and_send_news(
+        self,
+        session: aiohttp.ClientSession,
+        item: DotaNewsItem,
+        target_chat_id: str | int,
+    ) -> Path:
+        tr = await self.translator.translate_news_event(session, item.title, item.contents)
+        html_path = self.renderer.render_news(
+            gid=item.gid,
+            title_ru=tr["title_ru"],
+            subtitle_ru=tr["subtitle_ru"],
+            body_html_ru=tr["body_html_ru"],
+            source_url=item.url,
+            timestamp=item.date,
+        )
+        title_html = f"📣 <b>{html.escape(tr['title_ru'][:220])}</b>\n\n"
+        link_html = f"\n\n🔗 <a href=\"{html.escape(item.url)}\">Открыть оригинал</a>"
+        max_summary = max(100, 1020 - len(title_html) - len(link_html))
+        summary_escaped = html.escape(tr["summary_ru"][:max_summary])
+        caption = f"{title_html}{summary_escaped}{link_html}"[:1024]
+        msg = await self.bot.send_document(
+            chat_id=target_chat_id,
+            document=FSInputFile(html_path),
+            caption=caption,
+        )
+        await self._pin_safe(target_chat_id, msg.message_id)
+        return html_path
+
+    async def run_poll_cycle(self, session: aiohttp.ClientSession) -> dict[str, int]:
+        async with self._poll_lock:
+            changes = await self.github_monitor.poll(session)
+            sent_commits = 0
+            for ch in changes:
+                await self.handle_repo_change(ch)
+                self.state.set_last_commit(ch.repo, ch.sha)
+                sent_commits += 1
+                await asyncio.sleep(0.5)
+
+            patches = await self.dota_monitor.poll_patches(session)
+            sent_patches = 0
+            for p in patches:
+                await self.process_and_send_patch(session, p, self.settings.telegram_chat_id, pin=True)
+                self.state.mark_patch_seen(p.patch_number)
+                sent_patches += 1
+
+            news = await self.dota_monitor.poll_news(session)
+            sent_news = 0
+            for n in news:
+                await self.process_and_send_news(session, n, self.settings.telegram_chat_id)
+                self.state.mark_news_seen(n.gid)
+                sent_news += 1
+
+            return {"commits": sent_commits, "patches": sent_patches, "news": sent_news}
+
+    async def monitor_loop(self, session: aiohttp.ClientSession) -> None:
+        logger.info("Starting monitor loop (interval=%ds)...", self.settings.poll_interval_seconds)
+        while True:
+            try:
+                await self.run_poll_cycle(session)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Unhandled error in monitor loop: %s", exc)
+            await asyncio.sleep(self.settings.poll_interval_seconds)
+
+    # --- Telegram command handlers ---
+
+    async def cmd_start(self, message: Message) -> None:
+        await message.answer(
+            "<b>Dota 2 Patch &amp; Client Monitor Bot</b>\n\n"
+            "Что я умею:\n"
+            "• Отслеживаю все коммиты в <code>muk-as/DOTA2_CLIENT</code> и <code>muk-as/DOTA2_WEB</code>\n"
+            "• Автоматически закрепляю патчи и КРУПНЫЕ изменения в группе\n"
+            "• Перевожу патчи и новости Dota 2 на русский через LLM и собираю HTML-страницу в стиле dota2.com\n\n"
+            "Команды:\n"
+            "/status — статус мониторинга\n"
+            "/check_now — проверить обновления прямо сейчас\n"
+            "/patch [версия] — перевести и сгенерировать HTML для патча (например <code>/patch 7.42a</code>)"
+        )
+
+    async def cmd_status(self, message: Message) -> None:
+        commits = self.state.data.get("last_commits", {})
+        patches = self.state.data.get("seen_patches", [])
+        latest_patch = patches[-1] if patches else "не определён"
+        llm_status = (
+            f"{self.settings.llm_provider} ({'OK' if self.translator.is_configured else 'нет ключа'})"
+        )
+        lines = [
+            "<b>Статус бота</b>",
+            f"• Целевой чат: <code>{html.escape(self.settings.telegram_chat_id)}</code>",
+            f"• Авто-закрепление: <b>{'вкл' if self.settings.auto_pin_enabled else 'выкл'}</b>",
+            f"• LLM: <code>{html.escape(llm_status)}</code>",
+            f"• Последний известный патч: <b>{html.escape(str(latest_patch))}</b>",
+            "• Последние коммиты:",
+        ]
+        for repo, sha in commits.items():
+            lines.append(f"  - <code>{html.escape(repo)}</code>: <code>{sha[:7]}</code>")
+        await message.answer("\n".join(lines))
+
+    async def cmd_check_now(self, message: Message) -> None:
+        if not self._is_authorized(message):
+            await message.answer("⛔ Недостаточно прав для выполнения этой команды.")
+            return
+        assert self._http_session is not None
+        if self._poll_lock.locked():
+            await message.answer("Проверка уже выполняется, подождите...")
+            return
+        await message.answer("Проверяю обновления...")
+        stats = await self.run_poll_cycle(self._http_session)
+        await message.answer(
+            f"Готово: коммитов — <b>{stats['commits']}</b>, "
+            f"патчей — <b>{stats['patches']}</b>, "
+            f"новостей — <b>{stats['news']}</b>."
+        )
+
+    async def cmd_patch(self, message: Message, command: CommandObject) -> None:
+        if not self._is_authorized(message):
+            await message.answer("⛔ Недостаточно прав для выполнения этой команды.")
+            return
+        assert self._http_session is not None
+        version = (command.args or "").strip()
+        if not version:
+            version = await self.dota_monitor.get_latest_patch_version(self._http_session) or ""
+        if not version:
+            await message.answer("Не удалось определить версию патча.")
+            return
+
+        patch = await self.dota_monitor.fetch_patch_details(self._http_session, version)
+        if not patch:
+            await message.answer(f"Патч <code>{html.escape(version)}</code> не найден.")
+            return
+
+        await self.process_and_send_patch(
+            self._http_session,
+            patch,
+            target_chat_id=message.chat.id,
+            pin=False,
+        )
+
+    async def start(self) -> None:
+        async with aiohttp.ClientSession() as session:
+            self._http_session = session
+            # Seed initial state on startup without crashing if an upstream API is temporarily down
+            try:
+                await self.run_poll_cycle(session)
+            except Exception as exc:
+                logger.warning("Initial poll cycle failed (will retry in monitor loop): %s", exc)
+            monitor_task = asyncio.create_task(self.monitor_loop(session))
+            try:
+                await self.dp.start_polling(self.bot)
+            finally:
+                monitor_task.cancel()
+                await asyncio.gather(monitor_task, return_exceptions=True)
+                await self.bot.session.close()
