@@ -141,7 +141,8 @@ class LLMTranslator:
         if not routes:
             raise RuntimeError("No LLM routes configured")
 
-        active_routes = [r for r in routes if not self._is_on_cooldown(r)] or routes
+        non_cooldown = [r for r in routes if not self._is_on_cooldown(r)]
+        active_routes = non_cooldown[:5] if non_cooldown else routes[:2]
         last_exc: Exception | None = None
 
         for route in active_routes:
@@ -247,15 +248,32 @@ class LLMTranslator:
             cleaned = fence_match.group(1).strip()
         return json.loads(cleaned)
 
+    @staticmethod
+    def _build_chunks(texts: list[str], max_items: int = 50, max_chars: int = 4500) -> list[list[str]]:
+        chunks: list[list[str]] = []
+        cur: list[str] = []
+        cur_chars = 0
+        for t in texts:
+            t_len = len(t)
+            if cur and (len(cur) >= max_items or cur_chars + t_len > max_chars):
+                chunks.append(cur)
+                cur = []
+                cur_chars = 0
+            cur.append(t)
+            cur_chars += t_len
+        if cur:
+            chunks.append(cur)
+        return chunks
+
     async def translate_strings_batch(
         self,
         session: aiohttp.ClientSession,
         texts: list[str],
-        batch_size: int = 70,
+        batch_size: int = 50,
         context_hint: str = "",
         progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
     ) -> list[str]:
-        """Translate a list of English patch-note strings to Russian in batches with per-call rolling context."""
+        """Translate a list of English patch-note strings to Russian in char-budgeted batches with rolling context."""
         if not texts:
             return []
         if not self.is_configured:
@@ -265,8 +283,9 @@ class LLMTranslator:
         recent_context: deque[tuple[str, str]] = deque(maxlen=8)
         translated: list[str] = []
         total = len(texts)
-        for i in range(0, total, batch_size):
-            chunk = texts[i : i + batch_size]
+        done = 0
+        chunks = self._build_chunks(texts, max_items=batch_size, max_chars=4500)
+        for idx, chunk in enumerate(chunks):
             context_block = ""
             if context_hint:
                 context_block += f"Контекст: {context_hint}\n"
@@ -291,19 +310,21 @@ class LLMTranslator:
                     SYSTEM_PROMPT_PATCH,
                     prompt,
                     validator=lambda p, n=len(chunk): isinstance(p, list) and len(p) == n,
-                    max_tokens=4096,
+                    max_tokens=8192,
                 )
                 ru_chunk = [str(x) for x in parsed]
                 translated.extend(ru_chunk)
                 for en_s, ru_s in zip(chunk[-6:], ru_chunk[-6:]):
                     recent_context.append((en_s, ru_s))
+                done += len(chunk)
                 if progress_cb:
-                    await progress_cb(min(i + len(chunk), total), total, used_route)
+                    await progress_cb(done, total, used_route)
             except Exception as exc:
-                logger.exception("LLM translation failed for chunk %d across all routes: %s", i, exc)
+                logger.exception("LLM translation failed for chunk %d across routes: %s", idx, exc)
                 translated.extend(chunk)
+                done += len(chunk)
                 if progress_cb:
-                    await progress_cb(min(i + len(chunk), total), total, "fallback")
+                    await progress_cb(done, total, "fallback")
         return translated
 
     async def translate_patch_data(
@@ -425,7 +446,7 @@ class LLMTranslator:
         except Exception as exc:
             logger.warning("Failed generating patch Telegram article: %s", exc)
             return {
-                "headline": f"ПАТЧ {patch_name.upper()} — ОСНОВНЫЕ ИЗМЕНЕНИЯ",
+                "headline": f"ПАТЧ {patch_name.upper()} — СВОДКА (ОРИГИНАЛ, LLM НЕДОСТУПНА)",
                 "body": digest_input[:2800],
             }
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 import aiohttp
@@ -160,8 +161,10 @@ class DotaBotApp:
     async def _edit_status_safe(self, msg: Message, text: str) -> None:
         try:
             await msg.edit_text(text)
-        except Exception:
-            pass
+        except TelegramRetryAfter as exc:
+            logger.warning("Telegram rate limit editing status (retry_after=%s)", exc.retry_after)
+        except Exception as exc:
+            logger.debug("Status edit skipped: %s", exc)
 
     async def process_and_send_patch(
         self,
@@ -189,8 +192,13 @@ class DotaBotApp:
         # Stage 1: Fast rich Telegram article first
         article = await self.translator.generate_patch_article_ru(session, patch.raw_data, self.assets)
         art_head = html.escape(article["headline"][:180].upper())
-        art_body = html.escape(article["body"][:3300])
         route_line = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+        overhead = len(f"🔥 <b>{art_head}</b>\n\n<blockquote expandable></blockquote>\n⏳ <i>Полная HTML-версия патча уже готовится...</i>{route_line}")
+        raw_body = article["body"][: max(200, 3800 - overhead)]
+        art_body = html.escape(raw_body)
+        while overhead + len(art_body) > 4096 and len(raw_body) > 100:
+            raw_body = raw_body[: int(len(raw_body) * 0.85)]
+            art_body = html.escape(raw_body)
         article_text = (
             f"🔥 <b>{art_head}</b>\n\n"
             f"<blockquote expandable>{art_body}</blockquote>\n"
@@ -239,12 +247,22 @@ class DotaBotApp:
             f"{route_info}\n"
             f"Официальная ссылка: https://www.dota2.com/patches/{p_num}"
         )
-        doc_msg = await self.bot.send_document(
-            chat_id=target_chat_id,
-            document=FSInputFile(html_path),
-            caption=caption,
-            reply_markup=self.build_feedback_keyboard(msg_key),
-        )
+        msg_key = f"patch_{patch.patch_number}"
+        try:
+            doc_msg = await self.bot.send_document(
+                chat_id=target_chat_id,
+                document=FSInputFile(html_path),
+                caption=caption,
+                reply_markup=self.build_feedback_keyboard(msg_key),
+            )
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+            doc_msg = await self.bot.send_document(
+                chat_id=target_chat_id,
+                document=FSInputFile(html_path),
+                caption=caption,
+                reply_markup=self.build_feedback_keyboard(msg_key),
+            )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
         await self._edit_status_safe(
