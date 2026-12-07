@@ -243,7 +243,7 @@ PATCH_TEMPLATE = """<!DOCTYPE html>
     {% for item in items %}
     <div class="card filterable" data-name="{{ item.name|lower }}">
       <div class="card-header">
-        <img class="item-img" src="{{ item.image_url }}" alt="{{ item.name }}" onerror="this.style.display='none'">
+        <img class="item-img" src="{{ item.image_url }}" alt="" onerror="this.style.display='none'">
         <div class="card-name">{{ item.name }}</div>
       </div>
       <ul class="notes">
@@ -260,7 +260,7 @@ PATCH_TEMPLATE = """<!DOCTYPE html>
     {% for item in neutral_items %}
     <div class="card filterable" data-name="{{ item.name|lower }}">
       <div class="card-header">
-        <img class="item-img" src="{{ item.image_url }}" alt="{{ item.name }}" onerror="this.style.display='none'">
+        <img class="item-img" src="{{ item.image_url }}" alt="" onerror="this.style.display='none'">
         <div class="card-name">{{ item.name }}</div>
       </div>
       <ul class="notes">
@@ -277,7 +277,7 @@ PATCH_TEMPLATE = """<!DOCTYPE html>
     {% for hero in heroes %}
     <div class="card filterable" data-name="{{ hero.name|lower }}">
       <div class="card-header">
-        <img class="hero-img" src="{{ hero.image_url }}" alt="{{ hero.name }}" onerror="this.style.display='none'">
+        <img class="hero-img" src="{{ hero.image_url }}" alt="" onerror="this.style.display='none'">
         <div class="card-name">{{ hero.name }}</div>
       </div>
       {% if hero.hero_notes %}

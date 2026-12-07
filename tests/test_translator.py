@@ -17,6 +17,7 @@ async def test_translate_patch_data_with_reroute() -> None:
         llm_provider_order="gemini,openai",
         gemini_api_key="gem-test",
         gemini_models="gemini-4-hydrogen,gemini-3.8-flash",
+        niceai_api_key="niceai-test",
         openai_api_key="sk-test",
         openai_models="gpt-4o-mini",
     )

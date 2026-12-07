@@ -142,7 +142,7 @@ class LLMTranslator:
             raise RuntimeError("No LLM routes configured")
 
         non_cooldown = [r for r in routes if not self._is_on_cooldown(r)]
-        active_routes = non_cooldown[:5] if non_cooldown else routes[:2]
+        active_routes = non_cooldown if non_cooldown else routes[:2]
         last_exc: Exception | None = None
 
         for route in active_routes:
@@ -198,9 +198,10 @@ class LLMTranslator:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        timeout_sec = 55 if route.provider == "niceai" else 35
         proxy = self.settings.llm_proxy_url or None
         async with session.post(
-            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=35, connect=10)
+            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10)
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -230,9 +231,10 @@ class LLMTranslator:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        timeout_sec = 55 if route.provider == "niceai" else 35
         proxy = self.settings.llm_proxy_url or None
         async with session.post(
-            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=35, connect=10)
+            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10)
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -242,14 +244,25 @@ class LLMTranslator:
     @staticmethod
     def _extract_json(raw: str) -> Any:
         cleaned = raw.strip()
-        # Strip markdown code fences if the model wrapped the JSON
         fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
         if fence_match:
             cleaned = fence_match.group(1).strip()
-        return json.loads(cleaned)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            # Fallback: extract outermost JSON array or object if model added prose around it
+            for open_ch, close_ch in (("[", "]"), ("{", "}")):
+                start = cleaned.find(open_ch)
+                end = cleaned.rfind(close_ch)
+                if start != -1 and end > start:
+                    try:
+                        return json.loads(cleaned[start : end + 1])
+                    except json.JSONDecodeError:
+                        pass
+            raise
 
     @staticmethod
-    def _build_chunks(texts: list[str], max_items: int = 50, max_chars: int = 4500) -> list[list[str]]:
+    def _build_chunks(texts: list[str], max_items: int = 25, max_chars: int = 2400) -> list[list[str]]:
         chunks: list[list[str]] = []
         cur: list[str] = []
         cur_chars = 0
@@ -265,15 +278,67 @@ class LLMTranslator:
             chunks.append(cur)
         return chunks
 
+    async def _translate_chunk_resilient(
+        self,
+        session: aiohttp.ClientSession,
+        chunk: list[str],
+        context_hint: str,
+        recent_context: deque[tuple[str, str]],
+    ) -> tuple[list[str], str]:
+        """Translate a chunk; if it fails and len(chunk) > 4, split in half and retry."""
+        context_block = ""
+        if context_hint:
+            context_block += f"Контекст: {context_hint}\n"
+        if recent_context:
+            examples = "\n".join(
+                f"- {en[:120]} => {ru[:120]}" for en, ru in list(recent_context)[-6:]
+            )
+            context_block += (
+                "Недавние переведённые строки (придерживайся этого же стиля и терминов):\n"
+                f"{examples}\n\n"
+            )
+
+        prompt = (
+            f"{context_block}"
+            f"Переведи на русский язык следующие {len(chunk)} строк патчноута Dota 2. "
+            f"Верни JSON-массив ровно из {len(chunk)} непустых строк:\n"
+            + json.dumps(chunk, ensure_ascii=False)
+        )
+        try:
+            parsed, used_route = await self._call_llm_validated(
+                session,
+                SYSTEM_PROMPT_PATCH,
+                prompt,
+                validator=lambda p, n=len(chunk): (
+                    isinstance(p, list)
+                    and len(p) == n
+                    and all(isinstance(x, str) and x.strip() for x in p)
+                ),
+                max_tokens=8192,
+            )
+            ru_chunk = [str(x) for x in parsed]
+            for en_s, ru_s in zip(chunk[-6:], ru_chunk[-6:]):
+                recent_context.append((en_s, ru_s))
+            return ru_chunk, used_route
+        except Exception as exc:
+            if len(chunk) > 4:
+                mid = len(chunk) // 2
+                logger.warning("Chunk of %d failed (%s); splitting into %d + %d...", len(chunk), exc, mid, len(chunk) - mid)
+                left_ru, route_l = await self._translate_chunk_resilient(session, chunk[:mid], context_hint, recent_context)
+                right_ru, route_r = await self._translate_chunk_resilient(session, chunk[mid:], context_hint, recent_context)
+                return left_ru + right_ru, (route_r if route_r != "fallback" else route_l)
+            logger.exception("LLM translation failed for small chunk (%d items): %s", len(chunk), exc)
+            return chunk, "fallback"
+
     async def translate_strings_batch(
         self,
         session: aiohttp.ClientSession,
         texts: list[str],
-        batch_size: int = 50,
+        batch_size: int = 25,
         context_hint: str = "",
         progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
     ) -> list[str]:
-        """Translate a list of English patch-note strings to Russian in char-budgeted batches with rolling context."""
+        """Translate a list of English patch-note strings to Russian in char-budgeted batches with split-on-error."""
         if not texts:
             return []
         if not self.is_configured:
@@ -284,47 +349,15 @@ class LLMTranslator:
         translated: list[str] = []
         total = len(texts)
         done = 0
-        chunks = self._build_chunks(texts, max_items=batch_size, max_chars=4500)
-        for idx, chunk in enumerate(chunks):
-            context_block = ""
-            if context_hint:
-                context_block += f"Контекст: {context_hint}\n"
-            if recent_context:
-                examples = "\n".join(
-                    f"- {en[:120]} => {ru[:120]}" for en, ru in list(recent_context)[-6:]
-                )
-                context_block += (
-                    "Недавние переведённые строки (придерживайся этого же стиля и терминов):\n"
-                    f"{examples}\n\n"
-                )
-
-            prompt = (
-                f"{context_block}"
-                f"Переведи на русский язык следующие {len(chunk)} строк патчноута Dota 2. "
-                f"Верни JSON-массив ровно из {len(chunk)} строк:\n"
-                + json.dumps(chunk, ensure_ascii=False)
+        chunks = self._build_chunks(texts, max_items=batch_size, max_chars=2400)
+        for chunk in chunks:
+            ru_chunk, used_route = await self._translate_chunk_resilient(
+                session, chunk, context_hint, recent_context
             )
-            try:
-                parsed, used_route = await self._call_llm_validated(
-                    session,
-                    SYSTEM_PROMPT_PATCH,
-                    prompt,
-                    validator=lambda p, n=len(chunk): isinstance(p, list) and len(p) == n,
-                    max_tokens=8192,
-                )
-                ru_chunk = [str(x) for x in parsed]
-                translated.extend(ru_chunk)
-                for en_s, ru_s in zip(chunk[-6:], ru_chunk[-6:]):
-                    recent_context.append((en_s, ru_s))
-                done += len(chunk)
-                if progress_cb:
-                    await progress_cb(done, total, used_route)
-            except Exception as exc:
-                logger.exception("LLM translation failed for chunk %d across routes: %s", idx, exc)
-                translated.extend(chunk)
-                done += len(chunk)
-                if progress_cb:
-                    await progress_cb(done, total, "fallback")
+            translated.extend(ru_chunk)
+            done += len(chunk)
+            if progress_cb:
+                await progress_cb(done, total, used_route)
         return translated
 
     async def translate_patch_data(

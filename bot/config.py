@@ -110,14 +110,14 @@ class Settings(BaseSettings):
                 )
 
         def add_niceai() -> None:
-            if not self.niceai_enabled:
+            if not self.niceai_enabled or not self.niceai_api_key:
                 return
             for m in niceai_models:
                 routes.append(
                     LLMRoute(
                         provider="niceai",
                         base_url=self.niceai_base_url,
-                        api_key=self.niceai_api_key or "no-key",
+                        api_key=self.niceai_api_key,
                         model=m,
                         kind="openai",
                     )
