@@ -18,7 +18,7 @@ from bot.config import Settings
 from bot.monitors.dota_monitor import DotaMonitor, DotaNewsItem, DotaPatch
 from bot.monitors.github_monitor import GitHubMonitor, RepoChange
 from bot.services.dota_assets import DotaAssets
-from bot.services.html_renderer import HtmlRenderer
+from bot.services.html_renderer import HtmlRenderer, classify_patch_kind
 from bot.services.llm_translator import LLMTranslator
 from bot.state import StateStore
 
@@ -344,9 +344,10 @@ class DotaBotApp:
 
         heroes_cnt = len(patch.raw_data.get("heroes", []))
         items_cnt = len(patch.raw_data.get("items", []))
+        _, badge_en, _ = classify_patch_kind(patch.patch_number, heroes_cnt)
         route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
         caption = (
-            f"📜 <b>ПОЛНЫЙ ПАТЧ {p_name} (HTML / RU)</b>\n"
+            f"📜 <b>{badge_en} · ПАТЧ {p_name} (HTML / RU)</b>\n"
             f"<blockquote>Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b></blockquote>"
             f"{route_info}\n"
             f"Официальная ссылка: https://www.dota2.com/patches/{p_num}"
@@ -383,6 +384,7 @@ class DotaBotApp:
                 body_html_ru=tr["body_html_ru"],
                 source_url=item.url,
                 timestamp=item.date,
+                slug_hint=item.title,
             )
             safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
             title_html = f"📣 <b>{html.escape(tr['title_ru'][:160].upper())}</b>\n\n"
@@ -418,6 +420,7 @@ class DotaBotApp:
                 body_html_ru=combined_body,
                 source_url=translated_parts[-1]["url"],
                 timestamp=items[-1].date,
+                slug_hint=f"dota2_digest_{items[-1].title}",
             )
 
             title_html = f"📣 <b>БОЛЬШОЕ ОБНОВЛЕНИЕ DOTA 2 ({len(items)} НОВОСТЕЙ)</b>\n\n"

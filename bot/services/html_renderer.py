@@ -1,11 +1,40 @@
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any
 
 from jinja2 import Environment, BaseLoader
 
 from bot.services.dota_assets import DotaAssets
 from bot.services.llm_translator import sanitize_news_html
+
+
+def classify_patch_kind(patch_number: str, heroes_count: int = 0) -> tuple[str, str, str]:
+    """Return (file_tag, badge_en, badge_ru) for lettered vs global patches."""
+    ver = patch_number.strip().lower()
+    if re.fullmatch(r"\d+\.\d+[a-z]+", ver):
+        return "minor_change", "MINOR CHANGE", "Minor Change · Балансный патч"
+    return "global_patch", "GLOBAL PATCH", "Global Patch · Глобальное обновление"
+
+
+def slugify_filename(text: str, fallback: str = "update", max_len: int = 48) -> str:
+    """Build a clean ASCII filename slug from an English or mixed title."""
+    translit_map = {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+        "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+        "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    }
+    lowered = text.lower().strip()
+    ascii_chars = "".join(translit_map.get(ch, ch) for ch in lowered)
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_chars).strip("_")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("_")
+    if slug:
+        return slug
+    safe_fb = re.sub(r"[^a-zA-Z0-9_-]+", "_", fallback).strip("_")
+    return safe_fb[:max_len] or "update"
 
 PATCH_TEMPLATE = """<!DOCTYPE html>
 <html lang="ru">
@@ -206,7 +235,7 @@ PATCH_TEMPLATE = """<!DOCTYPE html>
 </head>
 <body>
   <header class="hero-banner">
-    <div class="badge">Обновление игрового процесса</div>
+    <div class="badge">{{ patch_badge }}</div>
     <h1>ПАТЧ {{ patch_name }}</h1>
     <div class="meta">Дата выхода: {{ patch_date }} · Перевод на русский язык</div>
   </header>
@@ -525,11 +554,13 @@ class HtmlRenderer:
                 }
             )
 
+        file_tag, _, badge_ru = classify_patch_kind(patch_number, len(heroes))
         template = self.env.from_string(PATCH_TEMPLATE)
         html = template.render(
             patch_number=patch_number,
             patch_name=patch_name,
             patch_date=patch_date,
+            patch_badge=badge_ru,
             general_notes=general_notes,
             items=items,
             neutral_items=neutral_items,
@@ -538,7 +569,8 @@ class HtmlRenderer:
 
         target_dir = self.output_dir / "patches"
         target_dir.mkdir(parents=True, exist_ok=True)
-        out_path = target_dir / f"patch_{patch_number}_ru.html"
+        safe_ver = re.sub(r"[^a-zA-Z0-9._-]+", "_", patch_number).strip("_")[:24] or "patch"
+        out_path = target_dir / f"patch_{safe_ver}_{file_tag}_ru.html"
         out_path.write_text(html, encoding="utf-8")
         return out_path
 
@@ -550,6 +582,7 @@ class HtmlRenderer:
         body_html_ru: str,
         source_url: str,
         timestamp: int = 0,
+        slug_hint: str = "",
     ) -> Path:
         date_str = (
             datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%d.%m.%Y")
@@ -567,6 +600,8 @@ class HtmlRenderer:
         )
         target_dir = self.output_dir / "news"
         target_dir.mkdir(parents=True, exist_ok=True)
-        out_path = target_dir / f"news_{gid}_ru.html"
+        safe_gid = re.sub(r"[^a-zA-Z0-9_-]+", "", str(gid))[-6:] or "0"
+        slug = slugify_filename(slug_hint or title_ru, fallback=f"news_{safe_gid}", max_len=42)
+        out_path = target_dir / f"{slug}_{safe_gid}_ru.html"
         out_path.write_text(html, encoding="utf-8")
         return out_path
