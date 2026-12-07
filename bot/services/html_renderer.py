@@ -511,11 +511,15 @@ class HtmlRenderer:
                         "notes": self._format_notes(ab.get("ability_notes", [])),
                     }
                 )
+            raw_hero_notes = self._format_notes(h.get("hero_notes", []))
+            hero_name_norm = hero_meta.name_ru.strip().lower()
+            if raw_hero_notes and raw_hero_notes[0]["text"].strip().lower() == hero_name_norm:
+                raw_hero_notes = raw_hero_notes[1:]
             heroes.append(
                 {
                     "name": hero_meta.name_ru,
                     "image_url": hero_meta.image_url,
-                    "hero_notes": self._format_notes(h.get("hero_notes", [])),
+                    "hero_notes": raw_hero_notes,
                     "talent_notes": self._format_notes(h.get("talent_notes", [])),
                     "abilities": abilities,
                 }

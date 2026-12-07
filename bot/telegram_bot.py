@@ -92,8 +92,8 @@ def format_patch_article_html(
 
 def format_repo_change(change: RepoChange) -> str:
     badge = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>" if change.is_major else "📦 <b>ОБНОВЛЕНИЕ КЛИЕНТА / ВЕБА</b>"
-    msg_escaped = html.escape(change.message[:550])
-    reason_line = f"\n⚠️ <b>Причина:</b> {html.escape(change.major_reason[:180])}" if change.major_reason else ""
+    msg_escaped = html.escape(change.message[:400])
+    reason_line = f"\n⚠️ <b>Причина:</b> {html.escape(change.major_reason[:120])}" if change.major_reason else ""
 
     header = (
         f"{badge}\n"
@@ -152,6 +152,7 @@ class DotaBotApp:
         self.dp.include_router(self.router)
         self._http_session: aiohttp.ClientSession | None = None
         self._poll_lock = asyncio.Lock()
+        self._translate_sem = asyncio.Semaphore(2)
         self._cooldowns: dict[tuple[int, str], float] = {}
 
     def _is_admin(self, message: Message) -> bool:
@@ -165,12 +166,13 @@ class DotaBotApp:
 
     def _check_cooldown(self, message: Message, command_name: str) -> int:
         """Returns remaining cooldown seconds (0 if allowed). Admins bypass cooldown."""
-        if self._is_admin(message) or not message.from_user:
+        if self._is_admin(message):
             return 0
         cd = self.settings.command_cooldown_seconds
         if cd <= 0:
             return 0
-        key = (message.from_user.id, command_name)
+        actor_id = message.from_user.id if message.from_user else message.chat.id
+        key = (actor_id, command_name)
         now = time.monotonic()
         until = self._cooldowns.get(key, 0.0)
         if now < until:
@@ -561,12 +563,13 @@ class DotaBotApp:
             return
 
         in_target_group = str(message.chat.id) == str(self.settings.telegram_chat_id)
-        await self.process_and_send_patch(
-            self._http_session,
-            patch,
-            target_chat_id=message.chat.id,
-            pin=in_target_group,
-        )
+        async with self._translate_sem:
+            await self.process_and_send_patch(
+                self._http_session,
+                patch,
+                target_chat_id=message.chat.id,
+                pin=in_target_group,
+            )
 
     async def cmd_news(self, message: Message, command: CommandObject) -> None:
         remaining = self._check_cooldown(message, "news")
@@ -586,12 +589,13 @@ class DotaBotApp:
 
         await self._edit_status_safe(status_msg, f"🤔 Перевожу {len(items)} новост(ь/и) и собираю HTML-страницу...")
         try:
-            await self.process_and_send_news_batch(
-                self._http_session,
-                items,
-                target_chat_id=message.chat.id,
-                pin=False,
-            )
+            async with self._translate_sem:
+                await self.process_and_send_news_batch(
+                    self._http_session,
+                    items,
+                    target_chat_id=message.chat.id,
+                    pin=False,
+                )
             await self._edit_status_safe(status_msg, "✅ Готово!")
         except Exception as exc:
             logger.exception("Failed /news command: %s", exc)

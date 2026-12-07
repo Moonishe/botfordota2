@@ -321,13 +321,13 @@ class LLMTranslator:
                 recent_context.append((en_s, ru_s))
             return ru_chunk, used_route
         except Exception as exc:
-            if len(chunk) > 4:
+            if len(chunk) > 1:
                 mid = len(chunk) // 2
                 logger.warning("Chunk of %d failed (%s); splitting into %d + %d...", len(chunk), exc, mid, len(chunk) - mid)
                 left_ru, route_l = await self._translate_chunk_resilient(session, chunk[:mid], context_hint, recent_context)
                 right_ru, route_r = await self._translate_chunk_resilient(session, chunk[mid:], context_hint, recent_context)
                 return left_ru + right_ru, (route_r if route_r != "fallback" else route_l)
-            logger.exception("LLM translation failed for small chunk (%d items): %s", len(chunk), exc)
+            logger.exception("LLM translation failed for single item: %s", exc)
             return chunk, "fallback"
 
     async def translate_strings_batch(
