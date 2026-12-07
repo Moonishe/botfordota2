@@ -4,11 +4,12 @@ from html.parser import HTMLParser
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import aiohttp
 
-from bot.config import Settings
+from bot.config import LLMRoute, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -73,22 +74,28 @@ def sanitize_news_html(raw_html: str) -> str:
     return "".join(sanitizer.parts)
 
 SYSTEM_PROMPT_PATCH = (
-    "Ты профессиональный переводчик патчноутов Dota 2 на русский язык. "
-    "Переводи точно, лаконично и естественно для русскоязычного комьюнити Dota 2. "
-    "Сохраняй все числа, проценты, формулы и знаки без изменений. "
-    "Термины: Armor -> Броня, Movement Speed -> Скорость передвижения, "
-    "Cooldown -> Перезарядка, Mana Cost -> Расход маны, Cast Range -> Дальность применения, "
-    "Attack Speed -> Скорость атаки, Base Attack Time -> Базовое время атаки, "
-    "Health -> Здоровье, Mana -> Мана, Duration -> Длительность, Radius -> Радиус. "
-    "Названия героев и предметов можно оставлять в привычном виде или с русским названием, "
-    "если это уместно. "
-    "Отвечай СТРОГО валидным JSON-массивом строк той же длины и в том же порядке, "
+    "Ты профессиональный переводчик патчноутов Dota 2 для русскоязычного комьюнити (уровня Liquipedia / Cybersport.ru). "
+    "Правила перевода:\n"
+    "1. НЕ переводи на русский названия предметов (оставляй Blink Dagger, Black King Bar, Aghanim's Scepter, "
+    "Aghanim's Shard, Force Staff, Glimmer Cape, Manta Style, Refresher Orb, Satanic, Daedalus, Radiance, "
+    "Eul's Scepter, Scythe of Vyse, Hand of Midas, Lotus Orb, Linken's Sphere и т.д. строго на английском).\n"
+    "2. НЕ переводи на русский имена героев (Anti-Mage, Shadow Fiend, Queen of Pain, Crystal Maiden и т.д.) "
+    "и названия способностей, если они являются именами собственными — пиши как принято в СНГ-комьюнити.\n"
+    "3. Используй естественные термины и англицизмы Dota 2 без дословного машинного перевода: "
+    "Armor -> броня, Movement Speed -> скорость передвижения, Cooldown -> перезарядка, "
+    "Mana Cost -> расход маны (манакост), Cast Range -> дальность применения, "
+    "Attack Speed -> скорость атаки, Base Attack Time -> базовое время атаки (BAT), "
+    "Lifesteal -> вампиризм (лайфстил), Spell Amplification -> усиление заклинаний, "
+    "Creep -> крип, Neutral Creep -> нейтральный крип, Facet -> аспект, Innate -> врождённая способность.\n"
+    "4. Сохраняй все числа, проценты, секунды, формулы (например 10/20/30/40) и знаки без изменений.\n"
+    "5. Отвечай СТРОГО валидным JSON-массивом строк той же длины и в том же порядке, "
     "без markdown-обёрток и лишних комментариев."
 )
 
 SYSTEM_PROMPT_NEWS = (
-    "Ты профессиональный переводчик официальных новостей и ивентов Dota 2 на русский язык. "
+    "Ты профессиональный переводчик официальных новостей и ивентов Dota 2 для русскоязычного комьюнити. "
     "Переведи заголовок и текст обновления/ивента на живой, атмосферный русский язык в стиле официального сайта dota2.com. "
+    "НЕ переводи дословно названия предметов, героев и устоявшиеся игровые термины/англицизмы Dota 2 (оставляй их в привычном для игроков виде). "
     "Удали или аккуратно преобразуй Steam BBCode теги ([b], [h1], [url=...], [list], [*] и т.д.) в чистый HTML "
     "(используй только теги <p>, <h3>, <ul>, <li>, <strong>, <em>, <a href=\"...\">). "
     "Верни СТРОГО валидный JSON-объект с ключами: "
@@ -98,16 +105,26 @@ SYSTEM_PROMPT_NEWS = (
 
 
 class LLMTranslator:
-    """Async translator supporting OpenAI-compatible and Anthropic Claude APIs."""
+    """Async translator with descending multi-provider & multi-model rerouting."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._route_cooldowns: dict[str, float] = {}
+        self.last_used_route: str = ""
 
     @property
     def is_configured(self) -> bool:
-        if self.settings.llm_provider == "anthropic":
-            return bool(self.settings.anthropic_api_key)
-        return bool(self.settings.openai_api_key)
+        return len(self.settings.llm_routes) > 0
+
+    def _route_key(self, route: LLMRoute) -> str:
+        return f"{route.provider}/{route.model}"
+
+    def _is_on_cooldown(self, route: LLMRoute) -> bool:
+        until = self._route_cooldowns.get(self._route_key(route), 0.0)
+        return time.monotonic() < until
+
+    def _set_cooldown(self, route: LLMRoute, seconds: float) -> None:
+        self._route_cooldowns[self._route_key(route)] = time.monotonic() + seconds
 
     async def _call_llm(
         self,
@@ -116,50 +133,57 @@ class LLMTranslator:
         user_prompt: str,
         max_tokens: int = 4096,
     ) -> str:
+        routes = self.settings.llm_routes
+        if not routes:
+            raise RuntimeError("No LLM routes configured")
+
+        # Try non-cooldown routes first; if all are on cooldown, try all anyway
+        active_routes = [r for r in routes if not self._is_on_cooldown(r)] or routes
         last_exc: Exception | None = None
-        for attempt in range(3):
+
+        for route in active_routes:
+            key = self._route_key(route)
             try:
-                if self.settings.llm_provider == "anthropic":
-                    return await self._call_anthropic(session, system_prompt, user_prompt, max_tokens)
-                return await self._call_openai(session, system_prompt, user_prompt, max_tokens)
+                if route.kind == "anthropic":
+                    res = await self._call_anthropic(session, route, system_prompt, user_prompt, max_tokens)
+                else:
+                    res = await self._call_openai(session, route, system_prompt, user_prompt, max_tokens)
+                self.last_used_route = key
+                return res
             except aiohttp.ClientResponseError as exc:
                 last_exc = exc
-                if exc.status not in (429, 500, 502, 503, 504) or attempt == 2:
-                    raise
-                retry_after = 0.0
+                cooldown = 600.0 if exc.status in (400, 401, 403, 404) else 90.0
                 if exc.headers and "Retry-After" in exc.headers:
                     try:
-                        retry_after = float(exc.headers["Retry-After"])
+                        cooldown = max(cooldown, float(exc.headers["Retry-After"]))
                     except ValueError:
-                        retry_after = 0.0
-                delay = max(retry_after, 2.0 * (2 ** attempt))
-                logger.warning("LLM HTTP %s, retrying in %.1fs...", exc.status, delay)
-                await asyncio.sleep(delay)
+                        pass
+                self._set_cooldown(route, cooldown)
+                logger.warning("LLM route %s failed (HTTP %s), rerouting to next model...", key, exc.status)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_exc = exc
-                if attempt == 2:
-                    raise
-                delay = 2.0 * (2 ** attempt)
-                logger.warning("LLM network error (%s), retrying in %.1fs...", exc, delay)
-                await asyncio.sleep(delay)
+                self._set_cooldown(route, 60.0)
+                logger.warning("LLM route %s network/timeout error (%s), rerouting to next model...", key, exc)
+
         assert last_exc is not None
         raise last_exc
 
     async def _call_openai(
         self,
         session: aiohttp.ClientSession,
+        route: LLMRoute,
         system_prompt: str,
         user_prompt: str,
         max_tokens: int,
     ) -> str:
-        base = self.settings.openai_base_url.rstrip("/")
+        base = route.base_url.rstrip("/")
         url = f"{base}/chat/completions"
         headers = {
-            "Authorization": f"Bearer {self.settings.openai_api_key}",
+            "Authorization": f"Bearer {route.api_key}",
             "Content-Type": "application/json",
         }
         payload = {
-            "model": self.settings.openai_model,
+            "model": route.model,
             "temperature": 0.2,
             "max_tokens": max_tokens,
             "messages": [
@@ -167,8 +191,9 @@ class LLMTranslator:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        proxy = self.settings.llm_proxy_url or None
         async with session.post(
-            url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=120)
+            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=120)
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -177,19 +202,20 @@ class LLMTranslator:
     async def _call_anthropic(
         self,
         session: aiohttp.ClientSession,
+        route: LLMRoute,
         system_prompt: str,
         user_prompt: str,
         max_tokens: int,
     ) -> str:
-        base = self.settings.anthropic_base_url.rstrip("/")
+        base = route.base_url.rstrip("/")
         url = f"{base}/v1/messages"
         headers = {
-            "x-api-key": self.settings.anthropic_api_key,
+            "x-api-key": route.api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
         payload = {
-            "model": self.settings.anthropic_model,
+            "model": route.model,
             "max_tokens": max_tokens,
             "temperature": 0.2,
             "system": system_prompt,
@@ -197,8 +223,9 @@ class LLMTranslator:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        proxy = self.settings.llm_proxy_url or None
         async with session.post(
-            url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=120)
+            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=120)
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -288,7 +315,7 @@ class LLMTranslator:
                     refs.append((note, "note"))
 
         originals = [obj[key] for obj, key in refs]
-        logger.info("Translating %d patch note strings via %s...", len(originals), self.settings.llm_provider)
+        logger.info("Translating %d patch note strings via %d configured LLM routes...", len(originals), len(self.settings.llm_routes))
         translated = await self.translate_strings_batch(session, originals)
 
         for (obj, key), ru_text in zip(refs, translated):

@@ -16,6 +16,7 @@ class StateStore:
             "last_commits": {},       # repo -> sha
             "seen_patches": [],       # list of patch_number strings
             "seen_news_gids": [],     # list of Steam news gid strings
+            "feedback": {},           # msg_key -> {"likes": [user_id], "dislikes": [user_id]}
         }
         self.load()
 
@@ -67,3 +68,36 @@ class StateStore:
             if len(seen) > 200:
                 self.data["seen_news_gids"] = seen[-200:]
             self.save()
+
+    def toggle_feedback(self, msg_key: str, user_id: int, vote: str) -> tuple[int, int, str]:
+        """Toggle like/dislike for a message key; returns (likes_count, dislikes_count, status_msg)."""
+        fb = self.data.setdefault("feedback", {})
+        entry = fb.setdefault(msg_key, {"likes": [], "dislikes": []})
+        likes: list[int] = entry.setdefault("likes", [])
+        dislikes: list[int] = entry.setdefault("dislikes", [])
+
+        if vote == "like":
+            if user_id in likes:
+                likes.remove(user_id)
+                status = "Оценка снята"
+            else:
+                if user_id in dislikes:
+                    dislikes.remove(user_id)
+                likes.append(user_id)
+                status = "👍 Спасибо за оценку!"
+        else:
+            if user_id in dislikes:
+                dislikes.remove(user_id)
+                status = "Оценка снята"
+            else:
+                if user_id in likes:
+                    likes.remove(user_id)
+                dislikes.append(user_id)
+                status = "👎 Учли! Будем улучшать перевод"
+
+        self.save()
+        return len(likes), len(dislikes), status
+
+    def get_feedback_counts(self, msg_key: str) -> tuple[int, int]:
+        entry = self.data.get("feedback", {}).get(msg_key, {})
+        return len(entry.get("likes", [])), len(entry.get("dislikes", []))

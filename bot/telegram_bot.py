@@ -3,11 +3,11 @@ import html
 import logging
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
-from aiogram.types import FSInputFile, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 import aiohttp
 
 from bot.config import Settings
@@ -92,6 +92,44 @@ class DotaBotApp:
         self.router.message.register(self.cmd_status, Command("status"))
         self.router.message.register(self.cmd_check_now, Command("check_now"))
         self.router.message.register(self.cmd_patch, Command("patch", "latest_patch"))
+        self.router.callback_query.register(self.on_feedback, F.data.startswith("fb:"))
+
+    def build_feedback_keyboard(self, msg_key: str) -> InlineKeyboardMarkup:
+        likes, dislikes = self.state.get_feedback_counts(msg_key)
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=f"👍 Перевод норм ({likes})",
+                        callback_data=f"fb:like:{msg_key}",
+                    ),
+                    InlineKeyboardButton(
+                        text=f"👎 Перевод кривой ({dislikes})",
+                        callback_data=f"fb:dislike:{msg_key}",
+                    ),
+                ]
+            ]
+        )
+
+    async def on_feedback(self, callback: CallbackQuery) -> None:
+        if not callback.data or not callback.from_user:
+            return
+        parts = callback.data.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, vote, msg_key = parts
+        if vote not in ("like", "dislike"):
+            return
+
+        _, _, status_text = self.state.toggle_feedback(msg_key, callback.from_user.id, vote)
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=self.build_feedback_keyboard(msg_key)
+                )
+            except Exception:
+                pass
+        await callback.answer(status_text)
 
     async def _pin_safe(self, chat_id: str | int, message_id: int) -> None:
         if not self.settings.auto_pin_enabled:
@@ -138,15 +176,18 @@ class DotaBotApp:
 
         heroes_cnt = len(patch.raw_data.get("heroes", []))
         items_cnt = len(patch.raw_data.get("items", []))
+        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route)}</code>" if self.translator.last_used_route else ""
         caption = (
             f"📜 <b>Патч {html.escape(patch.patch_name)} (RU)</b>\n"
-            f"Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b>\n"
+            f"Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b>{route_info}\n"
             f"Официальная ссылка: https://www.dota2.com/patches/{html.escape(patch.patch_number)}"
         )[:1024]
+        msg_key = f"patch_{patch.patch_number}"
         doc_msg = await self.bot.send_document(
             chat_id=target_chat_id,
             document=FSInputFile(html_path),
             caption=caption,
+            reply_markup=self.build_feedback_keyboard(msg_key),
         )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
@@ -168,14 +209,17 @@ class DotaBotApp:
             timestamp=item.date,
         )
         title_html = f"📣 <b>{html.escape(tr['title_ru'][:220])}</b>\n\n"
-        link_html = f"\n\n🔗 <a href=\"{html.escape(item.url)}\">Открыть оригинал</a>"
+        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route)}</code>" if self.translator.last_used_route else ""
+        link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(item.url)}\">Открыть оригинал</a>"
         max_summary = max(100, 1020 - len(title_html) - len(link_html))
         summary_escaped = html.escape(tr["summary_ru"][:max_summary])
         caption = f"{title_html}{summary_escaped}{link_html}"[:1024]
+        msg_key = f"news_{item.gid}"
         msg = await self.bot.send_document(
             chat_id=target_chat_id,
             document=FSInputFile(html_path),
             caption=caption,
+            reply_markup=self.build_feedback_keyboard(msg_key),
         )
         await self._pin_safe(target_chat_id, msg.message_id)
         return html_path
@@ -236,8 +280,11 @@ class DotaBotApp:
         commits = self.state.data.get("last_commits", {})
         patches = self.state.data.get("seen_patches", [])
         latest_patch = patches[-1] if patches else "не определён"
+        routes = self.settings.llm_routes
         llm_status = (
-            f"{self.settings.llm_provider} ({'OK' if self.translator.is_configured else 'нет ключа'})"
+            f"{len(routes)} маршр. (1-й: {routes[0].provider}/{routes[0].model})"
+            if routes
+            else "нет ключей"
         )
         lines = [
             "<b>Статус бота</b>",

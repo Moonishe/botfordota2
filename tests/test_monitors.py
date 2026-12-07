@@ -55,3 +55,15 @@ def test_state_store_persistence(tmp_path: Path) -> None:
     assert reloaded.is_patch_seen("7.42a") is True
     assert reloaded.is_news_seen("1851095567571964") is True
     assert reloaded.is_patch_seen("7.99") is False
+
+
+def test_state_store_feedback_toggle(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    likes, dislikes, _ = store.toggle_feedback("patch_7.42a", 101, "like")
+    assert (likes, dislikes) == (1, 0)
+    # Switch vote to dislike
+    likes, dislikes, _ = store.toggle_feedback("patch_7.42a", 101, "dislike")
+    assert (likes, dislikes) == (0, 1)
+    # Toggle off
+    likes, dislikes, _ = store.toggle_feedback("patch_7.42a", 101, "dislike")
+    assert (likes, dislikes) == (0, 0)
