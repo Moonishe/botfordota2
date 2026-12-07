@@ -159,14 +159,14 @@ class LLMTranslator:
                 return parsed, key
             except aiohttp.ClientResponseError as exc:
                 last_exc = exc
-                cooldown = 600.0 if exc.status in (400, 401, 403, 404) else 90.0
+                cooldown = 600.0 if exc.status in (401, 404) else 90.0
                 if exc.headers and "Retry-After" in exc.headers:
                     try:
                         cooldown = max(cooldown, float(exc.headers["Retry-After"]))
                     except ValueError:
                         pass
                 self._set_cooldown(route, cooldown)
-                logger.warning("LLM route %s failed (HTTP %s), rerouting to next model...", key, exc.status)
+                logger.warning("LLM route %s failed (HTTP %s: %s), rerouting to next model...", key, exc.status, exc.message)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
                 last_exc = exc
                 self._set_cooldown(route, 60.0)

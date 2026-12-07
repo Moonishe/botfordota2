@@ -20,6 +20,7 @@ from bot.monitors.github_monitor import GitHubMonitor, RepoChange
 from bot.services.dota_assets import DotaAssets
 from bot.services.html_renderer import HtmlRenderer, classify_patch_kind
 from bot.services.llm_translator import LLMTranslator
+from bot.services.telegraph_publisher import TelegraphPublisher
 from bot.state import StateStore
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,7 @@ class DotaBotApp:
         self.assets = DotaAssets()
         self.translator = LLMTranslator(settings)
         self.renderer = HtmlRenderer(output_dir=settings.output_dir, assets=self.assets)
+        self.telegraph = TelegraphPublisher(state=self.state)
 
         self.bot = Bot(
             token=settings.telegram_bot_token,
@@ -341,17 +343,41 @@ class DotaBotApp:
             progress_cb=on_progress,
         )
         html_path = self.renderer.render_patch(translated)
+        tg_pages = await self.telegraph.publish_patch(session, translated, self.assets)
+
+        tg_links_block = ""
+        if tg_pages:
+            links = [f'• <a href="{html.escape(u, quote=True)}">{html.escape(t)}</a>' for t, u in tg_pages]
+            tg_links_block = "\n\n📖 <b>Полный патч в Telegraph (Instant View):</b>\n" + "\n".join(links)
+            # Update the earlier Telegram article with the Telegraph Instant View links
+            final_article = article_text.replace(
+                "⏳ <i>Полная HTML-версия патча уже готовится...</i>",
+                "📖 <b>Полный патч (все герои и предметы):</b>\n" + "\n".join(links),
+            )
+            if len(final_article) <= 4096:
+                try:
+                    await article_msg.edit_text(
+                        final_article,
+                        reply_markup=self.build_feedback_keyboard(msg_key),
+                        disable_web_page_preview=True,
+                    )
+                except Exception:
+                    pass
 
         heroes_cnt = len(patch.raw_data.get("heroes", []))
         items_cnt = len(patch.raw_data.get("items", []))
         _, badge_en, _ = classify_patch_kind(patch.patch_number, heroes_cnt)
         route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
-        caption = (
+        base_caption = (
             f"📜 <b>{badge_en} · ПАТЧ {p_name} (HTML / RU)</b>\n"
             f"<blockquote>Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b></blockquote>"
             f"{route_info}\n"
             f"Официальная ссылка: https://www.dota2.com/patches/{p_num}"
         )
+        if tg_links_block and len(base_caption) + len(tg_links_block) <= 1024:
+            caption = base_caption + tg_links_block
+        else:
+            caption = base_caption
         msg_key = f"patch_{patch.patch_number}"
         doc_msg = await self._send_document_safe(
             chat_id=target_chat_id,
@@ -386,10 +412,18 @@ class DotaBotApp:
                 timestamp=item.date,
                 slug_hint=item.title,
             )
+            tg_url = await self.telegraph.publish_news(
+                session,
+                title_ru=tr["title_ru"],
+                subtitle_ru=tr["subtitle_ru"],
+                body_html_ru=tr["body_html_ru"],
+                source_url=item.url,
+            )
             safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
             title_html = f"📣 <b>{html.escape(tr['title_ru'][:160].upper())}</b>\n\n"
             route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
-            link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(safe_url[:220])}\">Открыть оригинал</a>"
+            tg_line = f'\n📖 <a href="{html.escape(tg_url, quote=True)}">Читать в Telegraph (Instant View)</a>' if tg_url else ""
+            link_html = f"{tg_line}{route_info}\n🔗 <a href=\"{html.escape(safe_url[:220])}\">Открыть оригинал</a>"
             raw_summary = tr["summary_ru"][: max(0, 960 - len(title_html) - len(link_html))]
             summary_escaped = html.escape(raw_summary) if raw_summary else ""
             while len(title_html) + len(summary_escaped) + len(link_html) + 45 > 1024 and len(raw_summary) > 20:
@@ -514,11 +548,11 @@ class DotaBotApp:
         patches = self.state.data.get("seen_patches", [])
         latest_patch = patches[-1] if patches else "не определён"
         routes = self.settings.llm_routes
-        llm_status = (
-            f"{len(routes)} маршр. (1-й: {routes[0].provider}/{routes[0].model})"
-            if routes
-            else "нет ключей"
-        )
+        if routes:
+            top_routes = ", ".join(f"{r.provider}/{r.model}" for r in routes[:4])
+            llm_status = f"{len(routes)} маршр. ({top_routes}...)"
+        else:
+            llm_status = "нет ключей"
         lines = [
             "<b>Статус бота</b>",
             f"• Целевой чат: <code>{html.escape(self.settings.telegram_chat_id)}</code>",
