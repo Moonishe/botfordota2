@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import os
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -9,6 +10,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 import aiohttp
+from aiohttp import web
 
 from bot.config import Settings
 from bot.monitors.dota_monitor import DotaMonitor, DotaNewsItem, DotaPatch
@@ -344,7 +346,22 @@ class DotaBotApp:
             pin=False,
         )
 
+    async def _start_health_server(self) -> web.AppRunner | None:
+        port_raw = os.environ.get("PORT", "").strip()
+        if not port_raw.isdigit():
+            return None
+        app = web.Application()
+        app.router.add_get("/", lambda _: web.Response(text="ok"))
+        app.router.add_get("/health", lambda _: web.Response(text="ok"))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", int(port_raw))
+        await site.start()
+        logger.info("Healthcheck HTTP server listening on port %s", port_raw)
+        return runner
+
     async def start(self) -> None:
+        health_runner = await self._start_health_server()
         async with aiohttp.ClientSession() as session:
             self._http_session = session
             # Seed initial state on startup without crashing if an upstream API is temporarily down
@@ -359,3 +376,5 @@ class DotaBotApp:
                 monitor_task.cancel()
                 await asyncio.gather(monitor_task, return_exceptions=True)
                 await self.bot.session.close()
+                if health_runner:
+                    await health_runner.cleanup()
