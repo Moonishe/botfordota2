@@ -157,6 +157,12 @@ class DotaBotApp:
         if change.is_major:
             await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
 
+    async def _edit_status_safe(self, msg: Message, text: str) -> None:
+        try:
+            await msg.edit_text(text)
+        except Exception:
+            pass
+
     async def process_and_send_patch(
         self,
         session: aiohttp.ClientSession,
@@ -164,32 +170,75 @@ class DotaBotApp:
         target_chat_id: str | int,
         pin: bool = True,
     ) -> Path:
-        notice = await self.bot.send_message(
+        p_name = html.escape(patch.patch_name[:80].upper())
+        p_num = html.escape(patch.patch_number[:40])
+        status_msg = await self.bot.send_message(
             chat_id=target_chat_id,
             text=(
-                f"🔥 <b>ВЫШЕЛ ПАТЧ DOTA 2: {html.escape(patch.patch_name.upper())}!</b>\n"
-                f"<blockquote>Перевожу изменения на русский и собираю HTML-страницу...</blockquote>"
+                f"⏳ <b>ПАТЧ {p_name}:</b> загружаю данные героев и предметов...\n"
+                f"<blockquote>Скоро выйдет подробная статья в Telegram, а затем полная HTML-страница.</blockquote>"
             ),
         )
-        if pin:
-            await self._pin_safe(target_chat_id, notice.message_id)
 
         await self.assets.ensure_loaded(session)
-        translated = await self.translator.translate_patch_data(session, patch.raw_data)
+        await self._edit_status_safe(
+            status_msg,
+            f"🤔 <b>ПАТЧ {p_name}:</b> пишу подробную статью-обзор для Telegram...",
+        )
+
+        # Stage 1: Fast rich Telegram article first
+        article = await self.translator.generate_patch_article_ru(session, patch.raw_data, self.assets)
+        art_head = html.escape(article["headline"][:180].upper())
+        art_body = html.escape(article["body"][:3300])
+        route_line = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+        article_text = (
+            f"🔥 <b>{art_head}</b>\n\n"
+            f"<blockquote expandable>{art_body}</blockquote>\n"
+            f"⏳ <i>Полная HTML-версия патча уже готовится...</i>{route_line}"
+        )
+        msg_key = f"patch_{patch.patch_number}"
+        article_msg = await self.bot.send_message(
+            chat_id=target_chat_id,
+            text=article_text,
+            reply_markup=self.build_feedback_keyboard(msg_key),
+        )
+        if pin:
+            await self._pin_safe(target_chat_id, article_msg.message_id)
+
+        # Stage 2: Full translation + standalone HTML page with live emoji progress
+        emojis = ("⏳", "🤔", "🙏")
+        step_counter = 0
+
+        async def on_progress(done: int, total: int, route_used: str) -> None:
+            nonlocal step_counter
+            emo = emojis[step_counter % len(emojis)]
+            step_counter += 1
+            await self._edit_status_safe(
+                status_msg,
+                f"{emo} <b>ПАТЧ {p_name}:</b> перевожу детали для HTML-страницы ({done}/{total})...\n"
+                f"<code>{html.escape(route_used[:80])}</code>",
+            )
+
+        await self._edit_status_safe(
+            status_msg,
+            f"🙏 <b>ПАТЧ {p_name}:</b> статья вышла! Перевожу полный патчноут для HTML-страницы...",
+        )
+        translated = await self.translator.translate_patch_data(
+            session,
+            patch.raw_data,
+            progress_cb=on_progress,
+        )
         html_path = self.renderer.render_patch(translated)
 
         heroes_cnt = len(patch.raw_data.get("heroes", []))
         items_cnt = len(patch.raw_data.get("items", []))
         route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
-        p_name = html.escape(patch.patch_name[:80].upper())
-        p_num = html.escape(patch.patch_number[:40])
         caption = (
-            f"📜 <b>ПАТЧ {p_name} (RU)</b>\n"
+            f"📜 <b>ПОЛНЫЙ ПАТЧ {p_name} (HTML / RU)</b>\n"
             f"<blockquote>Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b></blockquote>"
             f"{route_info}\n"
             f"Официальная ссылка: https://www.dota2.com/patches/{p_num}"
         )
-        msg_key = f"patch_{patch.patch_number}"
         doc_msg = await self.bot.send_document(
             chat_id=target_chat_id,
             document=FSInputFile(html_path),
@@ -198,6 +247,10 @@ class DotaBotApp:
         )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
+        await self._edit_status_safe(
+            status_msg,
+            f"✅ <b>ПАТЧ {p_name}:</b> статья и полная HTML-страница готовы!",
+        )
         return html_path
 
     async def process_and_send_news_batch(

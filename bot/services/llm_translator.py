@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import aiohttp
 
@@ -199,7 +199,7 @@ class LLMTranslator:
         }
         proxy = self.settings.llm_proxy_url or None
         async with session.post(
-            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=120)
+            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=35, connect=10)
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -231,7 +231,7 @@ class LLMTranslator:
         }
         proxy = self.settings.llm_proxy_url or None
         async with session.post(
-            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=120)
+            url, headers=headers, json=payload, proxy=proxy, timeout=aiohttp.ClientTimeout(total=35, connect=10)
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -251,8 +251,9 @@ class LLMTranslator:
         self,
         session: aiohttp.ClientSession,
         texts: list[str],
-        batch_size: int = 35,
+        batch_size: int = 70,
         context_hint: str = "",
+        progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
     ) -> list[str]:
         """Translate a list of English patch-note strings to Russian in batches with per-call rolling context."""
         if not texts:
@@ -263,7 +264,8 @@ class LLMTranslator:
 
         recent_context: deque[tuple[str, str]] = deque(maxlen=8)
         translated: list[str] = []
-        for i in range(0, len(texts), batch_size):
+        total = len(texts)
+        for i in range(0, total, batch_size):
             chunk = texts[i : i + batch_size]
             context_block = ""
             if context_hint:
@@ -284,7 +286,7 @@ class LLMTranslator:
                 + json.dumps(chunk, ensure_ascii=False)
             )
             try:
-                parsed, _ = await self._call_llm_validated(
+                parsed, used_route = await self._call_llm_validated(
                     session,
                     SYSTEM_PROMPT_PATCH,
                     prompt,
@@ -295,15 +297,20 @@ class LLMTranslator:
                 translated.extend(ru_chunk)
                 for en_s, ru_s in zip(chunk[-6:], ru_chunk[-6:]):
                     recent_context.append((en_s, ru_s))
+                if progress_cb:
+                    await progress_cb(min(i + len(chunk), total), total, used_route)
             except Exception as exc:
                 logger.exception("LLM translation failed for chunk %d across all routes: %s", i, exc)
                 translated.extend(chunk)
+                if progress_cb:
+                    await progress_cb(min(i + len(chunk), total), total, "fallback")
         return translated
 
     async def translate_patch_data(
         self,
         session: aiohttp.ClientSession,
         raw_patch: dict[str, Any],
+        progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Collect all note strings from Dota 2 patch JSON, translate them, and return a copy with Russian notes."""
         patch = json.loads(json.dumps(raw_patch))  # deep copy
@@ -346,12 +353,81 @@ class LLMTranslator:
             session,
             originals,
             context_hint=f"Патч Dota 2 {patch_name}".strip(),
+            progress_cb=progress_cb,
         )
 
         for (obj, key), ru_text in zip(refs, translated):
             obj[key] = ru_text
 
         return patch
+
+    async def generate_patch_article_ru(
+        self,
+        session: aiohttp.ClientSession,
+        raw_patch: dict[str, Any],
+        assets: Any,
+    ) -> dict[str, str]:
+        """Generate a rich, structured Russian Telegram article summarizing the patch in 1 fast LLM call."""
+        patch_name = str(raw_patch.get("patch_name") or raw_patch.get("patch_number") or "")
+        compact_lines: list[str] = []
+
+        for g in raw_patch.get("general_notes", []):
+            title = g.get("title", "General")
+            notes = [n.get("note", "") for n in g.get("generic", [])[:8] if n.get("note")]
+            if notes:
+                compact_lines.append(f"[GENERAL: {title}] " + " | ".join(notes))
+
+        for it in raw_patch.get("items", [])[:15]:
+            name = assets.get_item(int(it.get("ability_id", 0))).name_ru
+            notes = [n.get("note", "") for n in it.get("ability_notes", [])[:4] if n.get("note")]
+            if notes:
+                compact_lines.append(f"[ITEM: {name}] " + " | ".join(notes))
+
+        for h in raw_patch.get("heroes", [])[:30]:
+            h_name = assets.get_hero(int(h.get("hero_id", 0))).name_ru
+            h_notes = [n.get("note", "") for n in h.get("hero_notes", [])[:3] if n.get("note")]
+            for ab in h.get("abilities", [])[:3]:
+                ab_name = assets.get_ability(int(ab.get("ability_id", 0))).name_ru
+                ab_notes = [n.get("note", "") for n in ab.get("ability_notes", [])[:2] if n.get("note")]
+                if ab_notes:
+                    h_notes.append(f"{ab_name}: " + "; ".join(ab_notes))
+            if h_notes:
+                compact_lines.append(f"[HERO: {h_name}] " + " | ".join(h_notes))
+
+        digest_input = "\n".join(compact_lines)[:10000]
+        if not self.is_configured:
+            return {
+                "headline": f"ПАТЧ {patch_name.upper()} — ОСНОВНЫЕ ИЗМЕНЕНИЯ",
+                "body": digest_input[:2800],
+            }
+
+        system_article = (
+            "Ты редактор крупного Telegram-канала по Dota 2. Напиши подробную, живую, хорошо структурированную "
+            "статью-обзор патча на русском языке (до 2800 символов, без HTML-тегов и без markdown-звёздочек). "
+            "НЕ переводи названия предметов, героев и устоявшиеся англицизмы (оставляй Blink Dagger, BKB, "
+            "Aghanim's Scepter, Anti-Mage и т.д.). Используй эмодзи для разделов (📌 ОБЩЕЕ, 🛡 ПРЕДМЕТЫ, ⚔️ ГЕРОИ) "
+            "и буллиты •. Верни СТРОГО валидный JSON-объект с ключами: "
+            "\"headline\" (броский заголовок КАПСОМ), \"body\" (подробный текст статьи)."
+        )
+        prompt = f"Патч {patch_name}\n\nДанные патча:\n{digest_input}"
+        try:
+            parsed, _ = await self._call_llm_validated(
+                session,
+                system_article,
+                prompt,
+                validator=lambda p: isinstance(p, dict) and "body" in p,
+                max_tokens=2048,
+            )
+            return {
+                "headline": str(parsed.get("headline", f"ПАТЧ {patch_name.upper()} — ОБЗОР")),
+                "body": str(parsed.get("body", ""))[:3200],
+            }
+        except Exception as exc:
+            logger.warning("Failed generating patch Telegram article: %s", exc)
+            return {
+                "headline": f"ПАТЧ {patch_name.upper()} — ОСНОВНЫЕ ИЗМЕНЕНИЯ",
+                "body": digest_input[:2800],
+            }
 
     async def translate_news_event(
         self,
