@@ -24,13 +24,13 @@ logger = logging.getLogger(__name__)
 
 
 def format_repo_change(change: RepoChange) -> str:
-    prefix = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ</b>\n" if change.is_major else ""
+    prefix = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>\n" if change.is_major else ""
     msg_escaped = html.escape(change.message[:600])
-    reason_line = f"\n<b>Причина важности:</b> {html.escape(change.major_reason[:200])}" if change.major_reason else ""
+    reason_line = f"\n<blockquote><b>Причина важности:</b> {html.escape(change.major_reason[:200])}</blockquote>" if change.major_reason else ""
 
     header = (
         f"{prefix}"
-        f"{html.escape(change.category_tag)} | <b>{html.escape(change.repo)}</b>\n"
+        f"{html.escape(change.category_tag)} | <b>{html.escape(change.repo.upper())}</b>\n"
         f"<pre>{msg_escaped}</pre>\n"
         f"Изменено файлов: <b>{change.files_changed}</b> | "
         f"<a href=\"{html.escape(change.html_url)}\">Открыть изменения ({change.short_sha})</a>"
@@ -53,7 +53,7 @@ def format_repo_change(change: RepoChange) -> str:
 
     result = header + files_preview
     if len(result) > 4096:
-        return header[:4096]
+        return header
     return result
 
 
@@ -167,8 +167,8 @@ class DotaBotApp:
         notice = await self.bot.send_message(
             chat_id=target_chat_id,
             text=(
-                f"🔥 <b>Вышел патч Dota 2: {html.escape(patch.patch_name)}!</b>\n"
-                f"Начинаю перевод на русский и генерацию HTML-страницы..."
+                f"🔥 <b>ВЫШЕЛ ПАТЧ DOTA 2: {html.escape(patch.patch_name.upper())}!</b>\n"
+                f"<blockquote>Перевожу изменения на русский и собираю HTML-страницу...</blockquote>"
             ),
         )
         if pin:
@@ -180,12 +180,15 @@ class DotaBotApp:
 
         heroes_cnt = len(patch.raw_data.get("heroes", []))
         items_cnt = len(patch.raw_data.get("items", []))
-        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route)}</code>" if self.translator.last_used_route else ""
+        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+        p_name = html.escape(patch.patch_name[:80].upper())
+        p_num = html.escape(patch.patch_number[:40])
         caption = (
-            f"📜 <b>Патч {html.escape(patch.patch_name)} (RU)</b>\n"
-            f"Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b>{route_info}\n"
-            f"Официальная ссылка: https://www.dota2.com/patches/{html.escape(patch.patch_number)}"
-        )[:1024]
+            f"📜 <b>ПАТЧ {p_name} (RU)</b>\n"
+            f"<blockquote>Изменено героев: <b>{heroes_cnt}</b> · предметов: <b>{items_cnt}</b></blockquote>"
+            f"{route_info}\n"
+            f"Официальная ссылка: https://www.dota2.com/patches/{p_num}"
+        )
         msg_key = f"patch_{patch.patch_number}"
         doc_msg = await self.bot.send_document(
             chat_id=target_chat_id,
@@ -197,29 +200,72 @@ class DotaBotApp:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
         return html_path
 
-    async def process_and_send_news(
+    async def process_and_send_news_batch(
         self,
         session: aiohttp.ClientSession,
-        item: DotaNewsItem,
+        items: list[DotaNewsItem],
         target_chat_id: str | int,
     ) -> Path:
-        tr = await self.translator.translate_news_event(session, item.title, item.contents)
-        html_path = self.renderer.render_news(
-            gid=item.gid,
-            title_ru=tr["title_ru"],
-            subtitle_ru=tr["subtitle_ru"],
-            body_html_ru=tr["body_html_ru"],
-            source_url=item.url,
-            timestamp=item.date,
-        )
-        safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
-        title_html = f"📣 <b>{html.escape(tr['title_ru'][:180])}</b>\n\n"
-        route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
-        link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(safe_url[:240])}\">Открыть оригинал</a>"
-        max_summary = max(0, 1020 - len(title_html) - len(link_html))
-        summary_escaped = html.escape(tr["summary_ru"][:max_summary]) if max_summary > 0 else ""
-        caption = f"{title_html}{summary_escaped}{link_html}"
-        msg_key = f"news_{item.gid}"
+        if len(items) == 1:
+            item = items[0]
+            tr = await self.translator.translate_news_event(session, item.title, item.contents)
+            html_path = self.renderer.render_news(
+                gid=item.gid,
+                title_ru=tr["title_ru"],
+                subtitle_ru=tr["subtitle_ru"],
+                body_html_ru=tr["body_html_ru"],
+                source_url=item.url,
+                timestamp=item.date,
+            )
+            safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
+            title_html = f"📣 <b>{html.escape(tr['title_ru'][:160].upper())}</b>\n\n"
+            route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+            link_html = f"{route_info}\n\n🔗 <a href=\"{html.escape(safe_url[:220])}\">Открыть оригинал</a>"
+            max_summary = max(0, 990 - len(title_html) - len(link_html))
+            summary_escaped = html.escape(tr["summary_ru"][:max_summary]) if max_summary > 0 else ""
+            quote_block = f"<blockquote expandable>{summary_escaped}</blockquote>" if summary_escaped else ""
+            caption = f"{title_html}{quote_block}{link_html}"
+            msg_key = f"news_{item.gid}"
+        else:
+            translated_parts: list[dict[str, str]] = []
+            for item in items:
+                tr = await self.translator.translate_news_event(session, item.title, item.contents)
+                safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
+                translated_parts.append({**tr, "url": safe_url})
+
+            combined_body = "\n".join(
+                f"<h3>{idx}. {html.escape(part['title_ru'])}</h3>\n"
+                f"{part['body_html_ru']}\n"
+                f"<p><a href=\"{html.escape(part['url'], quote=True)}\">Оригинал новости</a></p>"
+                for idx, part in enumerate(translated_parts, 1)
+            )
+            digest_gid = f"digest_{items[0].gid}_{len(items)}"
+            digest_title = f"Дайджест обновлений Dota 2 ({len(items)} новостей)"
+            html_path = self.renderer.render_news(
+                gid=digest_gid,
+                title_ru=digest_title,
+                subtitle_ru="Сводка всех новых официальных анонсов и событий",
+                body_html_ru=combined_body,
+                source_url=translated_parts[-1]["url"],
+                timestamp=items[-1].date,
+            )
+
+            title_html = f"📣 <b>БОЛЬШОЕ ОБНОВЛЕНИЕ DOTA 2 ({len(items)} НОВОСТЕЙ)</b>\n\n"
+            route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+            raw_budget = max(80, 820 - len(title_html) - len(route_info))
+            per_item = max(40, raw_budget // len(translated_parts))
+            bullets = []
+            used_chars = 0
+            for idx, part in enumerate(translated_parts, 1):
+                line = f"{idx}. {part['title_ru']}: {part['summary_ru']}"[:per_item]
+                if used_chars + len(line) + 1 > raw_budget:
+                    break
+                bullets.append(html.escape(line))
+                used_chars += len(line) + 1
+            body_preview = "\n".join(bullets)
+            caption = f"{title_html}<blockquote expandable>{body_preview}</blockquote>{route_info}"
+            msg_key = digest_gid
+
         msg = await self.bot.send_document(
             chat_id=target_chat_id,
             document=FSInputFile(html_path),
@@ -248,10 +294,11 @@ class DotaBotApp:
 
             news = await self.dota_monitor.poll_news(session)
             sent_news = 0
-            for n in news:
-                await self.process_and_send_news(session, n, self.settings.telegram_chat_id)
-                self.state.mark_news_seen(n.gid)
-                sent_news += 1
+            if news:
+                await self.process_and_send_news_batch(session, news, self.settings.telegram_chat_id)
+                for n in news:
+                    self.state.mark_news_seen(n.gid)
+                sent_news = len(news)
 
             return {"commits": sent_commits, "patches": sent_patches, "news": sent_news}
 
