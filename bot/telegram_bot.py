@@ -24,17 +24,83 @@ from bot.state import StateStore
 logger = logging.getLogger(__name__)
 
 
+def _format_bullet(raw_item: str) -> str:
+    """Format 'Entity: description' as '• <b>Entity</b>: description' with safe escaping."""
+    text = str(raw_item).strip()
+    if not text.startswith("[") and ":" in text and text.index(":") <= 45:
+        head, rest = text.split(":", 1)
+        return f"• <b>{html.escape(head.strip())}</b>: {html.escape(rest.strip())}"
+    return f"• {html.escape(text)}"
+
+
+def format_patch_article_html(
+    article: dict,
+    route_name: str = "",
+    max_len: int = 4096,
+) -> str:
+    """Render structured patch article into clean, stylish Telegram HTML guaranteed <= max_len."""
+    art_head = html.escape(str(article.get("headline", "ОБЗОР ПАТЧА"))[:140].upper())
+    tldr = html.escape(str(article.get("tldr", ""))[:350].strip())
+    route_line = f"\n🤖 <code>{html.escape(route_name[:80])}</code>" if route_name else ""
+
+    parts: list[str] = [f"🔥 <b>{art_head}</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    if tldr:
+        parts.append(f"<blockquote>{tldr}</blockquote>")
+
+    header_str = "\n".join(parts)
+    footer = f"\n⏳ <i>Полная HTML-версия патча уже готовится...</i>{route_line}"
+
+    sections_html: list[str] = []
+    cur_len = len(header_str) + 1 + len(footer)
+    for sec in article.get("sections", []):
+        if not isinstance(sec, dict) or not isinstance(sec.get("items"), list):
+            continue
+        sec_title = html.escape(str(sec.get("title", ""))[:60].upper())
+        raw_items = [str(x) for x in sec["items"] if x]
+        if not raw_items:
+            continue
+
+        is_expandable = len(raw_items) > 5 or "ГЕРО" in sec_title
+        wrapper_overhead = len(sec_title) + (55 if is_expandable else 15)
+        if cur_len + wrapper_overhead >= max_len:
+            break
+
+        sec_lines: list[str] = []
+        sec_len = wrapper_overhead
+        for item in raw_items:
+            b = _format_bullet(item[:240])
+            if cur_len + sec_len + len(b) + 2 > max_len:
+                break
+            sec_lines.append(b)
+            sec_len += len(b) + 1
+
+        if not sec_lines:
+            continue
+
+        if is_expandable:
+            block = f"\n<blockquote expandable><b>{sec_title}</b>\n" + "\n".join(sec_lines) + "</blockquote>"
+        else:
+            block = f"\n<b>{sec_title}</b>\n" + "\n".join(sec_lines)
+
+        if cur_len + len(block) + 1 <= max_len:
+            sections_html.append(block)
+            cur_len += len(block) + 1
+
+    return header_str + "\n" + "\n".join(sections_html) + footer
+
+
 def format_repo_change(change: RepoChange) -> str:
-    prefix = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>\n" if change.is_major else ""
-    msg_escaped = html.escape(change.message[:600])
-    reason_line = f"\n<blockquote><b>Причина важности:</b> {html.escape(change.major_reason[:200])}</blockquote>" if change.major_reason else ""
+    badge = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>" if change.is_major else "📦 <b>ОБНОВЛЕНИЕ КЛИЕНТА / ВЕБА</b>"
+    msg_escaped = html.escape(change.message[:550])
+    reason_line = f"\n⚠️ <b>Причина:</b> {html.escape(change.major_reason[:180])}" if change.major_reason else ""
 
     header = (
-        f"{prefix}"
-        f"{html.escape(change.category_tag)} | <b>{html.escape(change.repo.upper())}</b>\n"
-        f"<pre>{msg_escaped}</pre>\n"
-        f"Изменено файлов: <b>{change.files_changed}</b> | "
-        f"<a href=\"{html.escape(change.html_url)}\">Открыть изменения ({change.short_sha})</a>"
+        f"{badge}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{html.escape(change.category_tag)} · <b>{html.escape(change.repo.upper())}</b>\n"
+        f"<blockquote>{msg_escaped}</blockquote>\n"
+        f"📁 Файлов изменено: <b>{change.files_changed}</b> · "
+        f"🔗 <a href=\"{html.escape(change.html_url)}\">Изменения ({change.short_sha})</a>"
         f"{reason_line}"
     )
 
@@ -42,7 +108,7 @@ def format_repo_change(change: RepoChange) -> str:
     if change.file_names:
         for fname in change.file_names[:8]:
             candidate = f"• <code>{html.escape(fname[:160])}</code>"
-            projected_len = len(header) + len("\n\n<b>Файлы:</b>\n") + sum(len(x) + 1 for x in files_lines) + len(candidate) + 40
+            projected_len = len(header) + len("\n\n<blockquote expandable><b>Файлы:</b>\n</blockquote>") + sum(len(x) + 1 for x in files_lines) + len(candidate) + 40
             if projected_len > 3950:
                 break
             files_lines.append(candidate)
@@ -50,7 +116,7 @@ def format_repo_change(change: RepoChange) -> str:
     files_preview = ""
     if files_lines:
         extra = f"\n… и ещё {change.files_changed - len(files_lines)}" if change.files_changed > len(files_lines) else ""
-        files_preview = "\n\n<b>Файлы:</b>\n" + "\n".join(files_lines) + extra
+        files_preview = "\n\n<blockquote expandable><b>Затронутые файлы:</b>\n" + "\n".join(files_lines) + extra + "</blockquote>"
 
     result = header + files_preview
     if len(result) > 4096:
@@ -215,18 +281,10 @@ class DotaBotApp:
 
         # Stage 1: Fast rich Telegram article first
         article = await self.translator.generate_patch_article_ru(session, patch.raw_data, self.assets)
-        art_head = html.escape(article["headline"][:180].upper())
-        route_line = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
-        overhead = len(f"🔥 <b>{art_head}</b>\n\n<blockquote expandable></blockquote>\n⏳ <i>Полная HTML-версия патча уже готовится...</i>{route_line}")
-        raw_body = article["body"][: max(200, 3800 - overhead)]
-        art_body = html.escape(raw_body)
-        while overhead + len(art_body) > 4096 and len(raw_body) > 100:
-            raw_body = raw_body[: int(len(raw_body) * 0.85)]
-            art_body = html.escape(raw_body)
-        article_text = (
-            f"🔥 <b>{art_head}</b>\n\n"
-            f"<blockquote expandable>{art_body}</blockquote>\n"
-            f"⏳ <i>Полная HTML-версия патча уже готовится...</i>{route_line}"
+        article_text = format_patch_article_html(
+            article,
+            route_name=self.translator.last_used_route,
+            max_len=4096,
         )
         msg_key = f"patch_{patch.patch_number}"
         article_msg = await self.bot.send_message(

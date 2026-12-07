@@ -387,7 +387,7 @@ class LLMTranslator:
         session: aiohttp.ClientSession,
         raw_patch: dict[str, Any],
         assets: Any,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         """Generate a rich, structured Russian Telegram article summarizing the patch in 1 fast LLM call."""
         patch_name = str(raw_patch.get("patch_name") or raw_patch.get("patch_number") or "")
         compact_lines: list[str] = []
@@ -416,19 +416,25 @@ class LLMTranslator:
                 compact_lines.append(f"[HERO: {h_name}] " + " | ".join(h_notes))
 
         digest_input = "\n".join(compact_lines)[:10000]
+        fallback_sections = [{"title": "📌 ОСНОВНЫЕ ИЗМЕНЕНИЯ (ОРИГИНАЛ)", "items": compact_lines[:15]}]
         if not self.is_configured:
             return {
-                "headline": f"ПАТЧ {patch_name.upper()} — ОСНОВНЫЕ ИЗМЕНЕНИЯ",
-                "body": digest_input[:2800],
+                "headline": f"ПАТЧ {patch_name.upper()} — СВОДКА (ОРИГИНАЛ, LLM НЕ НАСТРОЕНА)",
+                "tldr": "Краткий список изменений патча.",
+                "sections": fallback_sections,
             }
 
         system_article = (
-            "Ты редактор крупного Telegram-канала по Dota 2. Напиши подробную, живую, хорошо структурированную "
-            "статью-обзор патча на русском языке (до 2800 символов, без HTML-тегов и без markdown-звёздочек). "
-            "НЕ переводи названия предметов, героев и устоявшиеся англицизмы (оставляй Blink Dagger, BKB, "
-            "Aghanim's Scepter, Anti-Mage и т.д.). Используй эмодзи для разделов (📌 ОБЩЕЕ, 🛡 ПРЕДМЕТЫ, ⚔️ ГЕРОИ) "
-            "и буллиты •. Верни СТРОГО валидный JSON-объект с ключами: "
-            "\"headline\" (броский заголовок КАПСОМ), \"body\" (подробный текст статьи)."
+            "Ты редактор топового Telegram-канала по Dota 2. Составь стильную, чёткую выжимку патча на русском языке.\n"
+            "Правила:\n"
+            "1. НЕ переводи названия предметов (Blink Dagger, BKB, Aghanim's Scepter и т.д.), героев (Anti-Mage, Lone Druid) и устоявшиеся англицизмы.\n"
+            "2. Никаких HTML-тегов и markdown-звёздочек внутри строк.\n"
+            "3. В каждом пункте начинай с названия сущности через двоеточие, например: "
+            "\"Spirit Bear (Lone Druid): теперь выкладывает Divine Rapier и Gem of True Sight перед тем, как спрятаться\".\n"
+            "4. Верни СТРОГО валидный JSON-объект с ключами:\n"
+            "- \"headline\": броский заголовок КАПСОМ (до 80 символов)\n"
+            "- \"tldr\": 1-2 коротких предложения о главной сути патча\n"
+            "- \"sections\": массив из 1-3 объектов {\"title\": \"📌 ОБЩЕЕ\" / \"🛡 ПРЕДМЕТЫ\" / \"⚔️ ГЕРОИ\", \"items\": [\"пункт 1\", ...]}"
         )
         prompt = f"Патч {patch_name}\n\nДанные патча:\n{digest_input}"
         try:
@@ -436,18 +442,24 @@ class LLMTranslator:
                 session,
                 system_article,
                 prompt,
-                validator=lambda p: isinstance(p, dict) and "body" in p,
-                max_tokens=2048,
+                validator=lambda p: (
+                    isinstance(p, dict)
+                    and isinstance(p.get("sections"), list)
+                    and any(isinstance(s, dict) and isinstance(s.get("items"), list) and s["items"] for s in p["sections"])
+                ),
+                max_tokens=2500,
             )
             return {
                 "headline": str(parsed.get("headline", f"ПАТЧ {patch_name.upper()} — ОБЗОР")),
-                "body": str(parsed.get("body", ""))[:3200],
+                "tldr": str(parsed.get("tldr", "")),
+                "sections": parsed["sections"],
             }
         except Exception as exc:
             logger.warning("Failed generating patch Telegram article: %s", exc)
             return {
                 "headline": f"ПАТЧ {patch_name.upper()} — СВОДКА (ОРИГИНАЛ, LLM НЕДОСТУПНА)",
-                "body": digest_input[:2800],
+                "tldr": "Не удалось перевести автоматически — ниже оригинальные пункты.",
+                "sections": fallback_sections,
             }
 
     async def translate_news_event(
