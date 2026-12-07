@@ -1,6 +1,9 @@
 from dataclasses import dataclass, field
 import logging
+import re
+import time
 from typing import Any
+import xml.etree.ElementTree as ET
 
 import aiohttp
 
@@ -90,23 +93,108 @@ class GitHubMonitor:
         self.state = state
         self.github_token = github_token
         self.major_files_threshold = major_files_threshold
+        self._etags: dict[str, str] = {}
+        self._rate_limit_until: float = 0.0
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, etag: str = "") -> dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "botfordota2/1.0",
         }
         if self.github_token:
             headers["Authorization"] = f"Bearer {self.github_token}"
+        if etag:
+            headers["If-None-Match"] = etag
         return headers
 
-    async def _get_json(self, session: aiohttp.ClientSession, url: str) -> Any:
-        async with session.get(url, headers=self._headers(), timeout=aiohttp.ClientTimeout(total=20)) as resp:
-            if resp.status == 403:
-                logger.warning("GitHub API rate limit or 403 for %s", url)
-                return None
+    async def _get_json(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        etag: str = "",
+    ) -> tuple[Any, str | None, bool]:
+        """Returns (json_data, new_etag, is_not_modified)."""
+        async with session.get(url, headers=self._headers(etag), timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            if resp.status == 304:
+                return None, etag, True
+            if resp.status in (403, 429):
+                reset_ts = resp.headers.get("X-RateLimit-Reset")
+                wait_sec = 300.0
+                if reset_ts and reset_ts.isdigit():
+                    wait_sec = max(60.0, float(int(reset_ts) - int(time.time()) + 5))
+                self._rate_limit_until = time.monotonic() + min(wait_sec, 3600.0)
+                logger.warning("GitHub API rate limit (%s) for %s; pausing REST API for %.0fs", resp.status, url, min(wait_sec, 3600.0))
+                return None, None, False
             resp.raise_for_status()
-            return await resp.json()
+            return await resp.json(), resp.headers.get("ETag"), False
+
+    async def _poll_repo_atom(self, session: aiohttp.ClientSession, repo: str) -> list[RepoChange]:
+        """Fallback to public commits.atom feed when REST API is rate-limited."""
+        url = f"https://github.com/{repo}/commits.atom"
+        async with session.get(url, headers={"User-Agent": "botfordota2/1.0"}, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            if resp.status != 200:
+                return []
+            xml_text = await resp.text()
+
+        root = ET.fromstring(xml_text)
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        entries = root.findall("atom:entry", ns)
+        if not entries:
+            return []
+
+        def parse_entry(entry: ET.Element) -> tuple[str, str, str, str]:
+            id_text = entry.findtext("atom:id", default="", namespaces=ns)
+            sha = id_text.rsplit("/", 1)[-1].strip()
+            title = entry.findtext("atom:title", default="", namespaces=ns).strip()
+            updated = entry.findtext("atom:updated", default="", namespaces=ns).strip()
+            link_el = entry.find("atom:link", ns)
+            href = link_el.attrib.get("href", f"https://github.com/{repo}/commit/{sha}") if link_el is not None else f"https://github.com/{repo}/commit/{sha}"
+            return sha, title, href, updated
+
+        latest_sha, _, _, _ = parse_entry(entries[0])
+        last_seen = self.state.get_last_commit(repo)
+        if last_seen is None:
+            self.state.set_last_commit(repo, latest_sha)
+            logger.info("Seeded %s via Atom at %s", repo, latest_sha[:7])
+            return []
+
+        if last_seen == latest_sha:
+            return []
+
+        new_entries: list[tuple[str, str, str, str]] = []
+        for entry in entries:
+            sha, title, href, updated = parse_entry(entry)
+            if sha == last_seen:
+                break
+            new_entries.append((sha, title, href, updated))
+
+        new_entries.reverse()
+        results: list[RepoChange] = []
+        for sha, title, href, updated in new_entries:
+            m = re.search(r"(\d+)\s+files?", title, re.IGNORECASE)
+            files_cnt = int(m.group(1)) if m else 1
+            is_major, reason, tag = classify_commit(
+                repo=repo,
+                message=title,
+                files=[{"filename": ""}] * files_cnt,
+                files_threshold=self.major_files_threshold,
+            )
+            results.append(
+                RepoChange(
+                    repo=repo,
+                    sha=sha,
+                    short_sha=sha[:7],
+                    message=title,
+                    html_url=href,
+                    committed_at=updated,
+                    files_changed=files_cnt,
+                    file_names=[],
+                    is_major=is_major,
+                    major_reason=reason,
+                    category_tag=tag,
+                )
+            )
+        return results
 
     async def poll(self, session: aiohttp.ClientSession) -> list[RepoChange]:
         changes: list[RepoChange] = []
@@ -119,16 +207,26 @@ class GitHubMonitor:
         return changes
 
     async def _poll_repo(self, session: aiohttp.ClientSession, repo: str) -> list[RepoChange]:
+        if time.monotonic() < self._rate_limit_until:
+            return await self._poll_repo_atom(session, repo)
+
         last_seen = self.state.get_last_commit(repo)
         new_commits: list[dict[str, Any]] = []
         found_last_seen = False
 
         for page in range(1, 4):
-            commits = await self._get_json(
-                session, f"{self.BASE_URL}/repos/{repo}/commits?per_page=30&page={page}"
+            etag = self._etags.get(repo, "") if page == 1 else ""
+            commits, new_etag, not_modified = await self._get_json(
+                session, f"{self.BASE_URL}/repos/{repo}/commits?per_page=30&page={page}", etag=etag
             )
-            if not commits or not isinstance(commits, list):
+            if not_modified:
+                return []
+            if commits is None:
+                return await self._poll_repo_atom(session, repo)
+            if not isinstance(commits, list) or not commits:
                 break
+            if page == 1 and new_etag:
+                self._etags[repo] = new_etag
 
             if last_seen is None:
                 # First run: seed current head without flooding
@@ -158,7 +256,7 @@ class GitHubMonitor:
 
         for c in new_commits:
             sha = c["sha"]
-            detail = await self._get_json(session, f"{self.BASE_URL}/repos/{repo}/commits/{sha}")
+            detail, _, _ = await self._get_json(session, f"{self.BASE_URL}/repos/{repo}/commits/{sha}")
             if not detail:
                 logger.warning("Stopping %s poll at %s due to missing commit details.", repo, sha[:7])
                 break
