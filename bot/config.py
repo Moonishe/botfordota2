@@ -24,7 +24,8 @@ class Settings(BaseSettings):
     # Telegram
     telegram_bot_token: str = Field(..., description="Telegram Bot API token")
     telegram_chat_id: str = Field(..., description="Target Telegram group/channel ID")
-    admin_user_ids: str = Field(default="", description="Comma-separated Telegram user IDs allowed to run commands")
+    admin_user_ids: str = Field(default="", description="Comma-separated Telegram user IDs allowed to run commands without cooldown")
+    command_cooldown_seconds: int = Field(default=120, ge=0, description="Cooldown for /patch and /news for non-admin users")
     auto_pin_enabled: bool = Field(default=True, description="Auto-pin patches and major updates")
 
     # Polling & GitHub

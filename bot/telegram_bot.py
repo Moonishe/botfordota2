@@ -3,6 +3,7 @@ import html
 import logging
 import os
 from pathlib import Path
+import time
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -151,12 +152,31 @@ class DotaBotApp:
         self.dp.include_router(self.router)
         self._http_session: aiohttp.ClientSession | None = None
         self._poll_lock = asyncio.Lock()
+        self._cooldowns: dict[tuple[int, str], float] = {}
+
+    def _is_admin(self, message: Message) -> bool:
+        return bool(message.from_user and message.from_user.id in self.settings.admin_ids)
 
     def _is_authorized(self, message: Message) -> bool:
         admin_ids = self.settings.admin_ids
         if admin_ids:
             return bool(message.from_user and message.from_user.id in admin_ids)
         return str(message.chat.id) == str(self.settings.telegram_chat_id)
+
+    def _check_cooldown(self, message: Message, command_name: str) -> int:
+        """Returns remaining cooldown seconds (0 if allowed). Admins bypass cooldown."""
+        if self._is_admin(message) or not message.from_user:
+            return 0
+        cd = self.settings.command_cooldown_seconds
+        if cd <= 0:
+            return 0
+        key = (message.from_user.id, command_name)
+        now = time.monotonic()
+        until = self._cooldowns.get(key, 0.0)
+        if now < until:
+            return max(1, int(until - now))
+        self._cooldowns[key] = now + cd
+        return 0
 
     def _register_handlers(self) -> None:
         self.router.message.register(self.cmd_start, Command("start", "help"))
@@ -523,8 +543,9 @@ class DotaBotApp:
         )
 
     async def cmd_patch(self, message: Message, command: CommandObject) -> None:
-        if not self._is_authorized(message):
-            await message.answer("⛔ Недостаточно прав для выполнения этой команды.")
+        remaining = self._check_cooldown(message, "patch")
+        if remaining > 0:
+            await message.answer(f"⏳ Подожди ещё <b>{remaining} сек.</b> перед повторным вызовом <code>/patch</code>.")
             return
         assert self._http_session is not None
         version = (command.args or "").strip()
@@ -539,16 +560,18 @@ class DotaBotApp:
             await message.answer(f"Патч <code>{html.escape(version)}</code> не найден.")
             return
 
+        in_target_group = str(message.chat.id) == str(self.settings.telegram_chat_id)
         await self.process_and_send_patch(
             self._http_session,
             patch,
             target_chat_id=message.chat.id,
-            pin=False,
+            pin=in_target_group,
         )
 
     async def cmd_news(self, message: Message, command: CommandObject) -> None:
-        if not self._is_authorized(message):
-            await message.answer("⛔ Недостаточно прав для выполнения этой команды.")
+        remaining = self._check_cooldown(message, "news")
+        if remaining > 0:
+            await message.answer(f"⏳ Подожди ещё <b>{remaining} сек.</b> перед повторным вызовом <code>/news</code>.")
             return
         assert self._http_session is not None
         arg = (command.args or "").strip()
