@@ -20,7 +20,12 @@ MAJOR_FILE_MARKERS = (
     "server.dll",
     "libclient",
     "libserver",
-    "dota2_news",
+)
+
+IGNORED_APP_MARKERS = (
+    "team fortress 2",
+    "440 - team fortress",
+    "232250 - team fortress",
 )
 
 
@@ -34,9 +39,48 @@ class RepoChange:
     committed_at: str
     files_changed: int
     file_names: list[str] = field(default_factory=list)
+    diff_summary: str = ""
     is_major: bool = False
     major_reason: str = ""
     category_tag: str = "#dota2_update"
+
+
+def _is_ignored_commit(files: list[dict[str, Any]], message: str) -> bool:
+    """Skip non-Dota2 commits (e.g., Team Fortress 2 in muk-as/DOTA2_WEB)."""
+    non_history = [f.get("filename", "").lower() for f in files if "_history_" not in f.get("filename", "").lower()]
+    if non_history and all(any(m in fn for m in IGNORED_APP_MARKERS) for fn in non_history):
+        return True
+    msg_l = message.lower()
+    return any(m in msg_l for m in IGNORED_APP_MARKERS)
+
+
+def summarize_commit_diff(files: list[dict[str, Any]]) -> str:
+    """Extract a concise human-readable summary of what actually changed inside the commit files."""
+    meaningful = [f for f in files if "_history_" not in f.get("filename", "").lower()]
+    if not meaningful:
+        return ""
+
+    highlights: list[str] = []
+    for f in meaningful[:4]:
+        fname = f.get("filename", "")
+        short_name = fname.rsplit("/", 1)[-1]
+        patch = f.get("patch", "") or ""
+        # Look for simple version/number changes in JSON/txt patches
+        removed = [ln[1:].strip() for ln in patch.splitlines() if ln.startswith("-") and not ln.startswith("---")]
+        added = [ln[1:].strip() for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+        ver_old = next((re.search(r'"?(?:buildid|version|patch|timeupdated)"?\s*:\s*"?([^",\s]+)', x, re.I) for x in removed if re.search(r'"?(?:buildid|version|patch|timeupdated)"?\s*:\s*"?([^",\s]+)', x, re.I)), None)
+        ver_new = next((re.search(r'"?(?:buildid|version|patch|timeupdated)"?\s*:\s*"?([^",\s]+)', x, re.I) for x in added if re.search(r'"?(?:buildid|version|patch|timeupdated)"?\s*:\s*"?([^",\s]+)', x, re.I)), None)
+        if ver_old and ver_new and ver_old.group(1) != ver_new.group(1):
+            highlights.append(f"{short_name}: {ver_old.group(1)} → {ver_new.group(1)}")
+        elif added and not removed:
+            highlights.append(f"{short_name} (+{len(added)} строк)")
+        elif removed and added:
+            highlights.append(f"{short_name} (~{len(added)} изм.)")
+        else:
+            highlights.append(short_name)
+
+    extra = f" (+ ещё {len(meaningful) - len(highlights)})" if len(meaningful) > len(highlights) else ""
+    return "; ".join(highlights) + extra
 
 
 def classify_commit(
@@ -46,13 +90,14 @@ def classify_commit(
     files_threshold: int,
 ) -> tuple[bool, str, str]:
     """Determine whether a GitHub commit is MAJOR, why, and its category tag."""
-    files_count = len(files)
-    file_names = [f.get("filename", "").lower() for f in files]
+    meaningful_files = [f for f in files if "_history_" not in f.get("filename", "").lower()]
+    files_count = len(meaningful_files)
+    file_names = [f.get("filename", "").lower() for f in meaningful_files]
     msg_lower = message.lower()
 
     if "dota2_client" in repo.lower():
         tag = "#dota2_client"
-    elif "dota2_news" in msg_lower or any("news" in fn for fn in file_names):
+    elif "dota2_news" in msg_lower or any("dota2_news" in fn for fn in file_names):
         tag = "#dota2_news"
     elif "steam_api" in msg_lower or "app_info" in msg_lower:
         tag = "#steam_api"
@@ -62,17 +107,19 @@ def classify_commit(
         tag = "#dota2_update"
 
     if files_count >= files_threshold:
-        return True, f"Изменено файлов: {files_count} (>= {files_threshold})", tag
+        return True, f"Крупное обновление ({files_count} файлов)", tag
 
     for marker in MAJOR_FILE_MARKERS:
         if any(marker in fn for fn in file_names):
-            return True, f"Затронут ключевой файл ({marker})", tag
+            return True, f"Затронут игровой файл ({marker})", tag
 
-    if "newsentry" in msg_lower or "dota2.com/newsentry" in msg_lower:
-        return True, "Новый пост / новость Dota 2", tag
+    # Only mark news as MAJOR if it's a brand-new English announcement (not translations like _thai.json)
+    is_new_english_news = any(fn.endswith("_english.json") and f.get("status") == "added" for f, fn in zip(meaningful_files, file_names))
+    if is_new_english_news or "dota2.com/newsentry" in msg_lower:
+        return True, "Новая официальная новость Dota 2", tag
 
     if ("570 - dota 2" in msg_lower or "373310 - dota 2 server" in msg_lower) and files_count >= 5:
-        return True, f"Обновление версии клиента/сервера ({files_count} файлов)", tag
+        return True, f"Обновление билда клиента/сервера ({files_count} файлов)", tag
 
     return False, "", tag
 
@@ -263,8 +310,15 @@ class GitHubMonitor:
 
             files = detail.get("files", [])
             msg = detail.get("commit", {}).get("message", "").strip()
+            if _is_ignored_commit(files, msg):
+                if not results:
+                    self.state.set_last_commit(repo, sha)
+                continue
+
             committed_at = detail.get("commit", {}).get("committer", {}).get("date", "")
             html_url = detail.get("html_url", f"https://github.com/{repo}/commit/{sha}")
+            meaningful_names = [f.get("filename", "") for f in files if "_history_" not in f.get("filename", "").lower()]
+            diff_summary = summarize_commit_diff(files)
 
             is_major, reason, tag = classify_commit(
                 repo=repo,
@@ -281,8 +335,9 @@ class GitHubMonitor:
                     message=msg,
                     html_url=html_url,
                     committed_at=committed_at,
-                    files_changed=len(files),
-                    file_names=[f.get("filename", "") for f in files[:25]],
+                    files_changed=len(meaningful_names) or len(files),
+                    file_names=meaningful_names[:15],
+                    diff_summary=diff_summary,
                     is_major=is_major,
                     major_reason=reason,
                     category_tag=tag,

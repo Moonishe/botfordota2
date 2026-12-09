@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from bot.monitors.github_monitor import classify_commit
+from bot.monitors.github_monitor import _is_ignored_commit, classify_commit, summarize_commit_diff
 from bot.state import StateStore
 
 
@@ -67,3 +67,32 @@ def test_state_store_feedback_toggle(tmp_path: Path) -> None:
     # Toggle off
     likes, dislikes, _ = store.toggle_feedback("patch_7.42a", 101, "dislike")
     assert (likes, dislikes) == (0, 0)
+
+
+def test_ignore_tf2_and_news_localization_not_major() -> None:
+    tf2_files = [
+        {"filename": "steam_api/versions/440 - Team Fortress 2.json"},
+        {"filename": "steam_api/_HISTORY_by_date.txt"},
+    ]
+    assert _is_ignored_commit(tf2_files, "steam_api | 2 files") is True
+
+    thai_news = [
+        {"filename": "dota2_news/689775938650507805/689775938650507805_thai.json", "status": "added"},
+        {"filename": "dota2_news/_HISTORY_by_date.txt", "status": "modified"},
+    ]
+    is_major, _, tag = classify_commit("muk-as/DOTA2_WEB", "dota2_news | 2 files", thai_news, 20)
+    assert is_major is False
+    assert tag == "#dota2_news"
+
+    en_news = [
+        {"filename": "dota2_news/689775938650507805/689775938650507805_english.json", "status": "added"},
+    ]
+    is_major_en, _, _ = classify_commit("muk-as/DOTA2_WEB", "dota2_news | 1 file", en_news, 20)
+    assert is_major_en is True
+
+    diff_text = summarize_commit_diff([
+        {"filename": "steam_api/versions/570 - Dota 2.json", "patch": '- "buildid": "6301"\n+ "buildid": "6302"'},
+        {"filename": "steam_api/_HISTORY_by_date.txt", "patch": "+ line"},
+    ])
+    assert "570 - Dota 2.json: 6301 → 6302" in diff_text
+    assert "_HISTORY_" not in diff_text

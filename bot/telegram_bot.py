@@ -93,15 +93,17 @@ def format_patch_article_html(
 
 def format_repo_change(change: RepoChange) -> str:
     badge = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>" if change.is_major else "📦 <b>ОБНОВЛЕНИЕ КЛИЕНТА / ВЕБА</b>"
-    msg_escaped = html.escape(change.message[:400])
+    msg_escaped = html.escape(change.message.splitlines()[0][:240])
+    diff_line = f"\n📝 <b>Что изменилось:</b> <code>{html.escape(change.diff_summary[:300])}</code>" if change.diff_summary else ""
     reason_line = f"\n⚠️ <b>Причина:</b> {html.escape(change.major_reason[:120])}" if change.major_reason else ""
 
     header = (
         f"{badge}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{html.escape(change.category_tag)} · <b>{html.escape(change.repo.upper())}</b>\n"
-        f"<blockquote>{msg_escaped}</blockquote>\n"
-        f"📁 Файлов изменено: <b>{change.files_changed}</b> · "
+        f"<blockquote>{msg_escaped}</blockquote>"
+        f"{diff_line}\n"
+        f"📁 Файлов: <b>{change.files_changed}</b> · "
         f"🔗 <a href=\"{html.escape(change.html_url)}\">Изменения ({change.short_sha})</a>"
         f"{reason_line}"
     )
@@ -117,13 +119,38 @@ def format_repo_change(change: RepoChange) -> str:
 
     files_preview = ""
     if files_lines:
-        extra = f"\n… и ещё {change.files_changed - len(files_lines)}" if change.files_changed > len(files_lines) else ""
+        extra = f"\n… и ещё {max(0, change.files_changed - len(files_lines))}" if change.files_changed > len(files_lines) else ""
         files_preview = "\n\n<blockquote expandable><b>Затронутые файлы:</b>\n" + "\n".join(files_lines) + extra + "</blockquote>"
 
     result = header + files_preview
     if len(result) > 4096:
         return header
     return result
+
+
+def format_minor_changes_digest(changes: list[RepoChange]) -> str:
+    """Group multiple minor GitHub commits into one compact, readable Telegram post."""
+    lines: list[str] = []
+    used = 0
+    for ch in changes[:15]:
+        first_line = ch.message.splitlines()[0][:80]
+        summary = ch.diff_summary or first_line
+        entry = (
+            f"• <b>{html.escape(ch.category_tag)}</b> — {html.escape(summary[:140])} "
+            f"(<a href=\"{html.escape(ch.html_url)}\">{ch.short_sha}</a>)"
+        )
+        if used + len(entry) + 1 > 3600:
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    if len(changes) > len(lines):
+        lines.append(f"… и ещё {len(changes) - len(lines)} обновлений")
+    body = "\n".join(lines)
+    return (
+        f"📦 <b>МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2 ({len(changes)})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<blockquote>{body}</blockquote>"
+    )
 
 
 class DotaBotApp:
@@ -490,11 +517,32 @@ class DotaBotApp:
         async with self._poll_lock:
             changes = await self.github_monitor.poll(session)
             sent_commits = 0
+            # Keep chronological newest SHA per repo (changes is oldest -> newest)
+            newest_sha_by_repo: dict[str, str] = {}
             for ch in changes:
+                newest_sha_by_repo[ch.repo] = ch.sha
+
+            major_changes = [c for c in changes if c.is_major]
+            minor_changes = [c for c in changes if not c.is_major]
+
+            for ch in major_changes:
                 await self.handle_repo_change(ch)
-                self.state.set_last_commit(ch.repo, ch.sha)
                 sent_commits += 1
                 await asyncio.sleep(0.5)
+
+            if len(minor_changes) == 1:
+                await self.handle_repo_change(minor_changes[0])
+                sent_commits += 1
+            elif len(minor_changes) > 1:
+                await self.bot.send_message(
+                    chat_id=self.settings.telegram_chat_id,
+                    text=format_minor_changes_digest(minor_changes),
+                    disable_web_page_preview=True,
+                )
+                sent_commits += len(minor_changes)
+
+            for repo, sha in newest_sha_by_repo.items():
+                self.state.set_last_commit(repo, sha)
 
             patches = await self.dota_monitor.poll_patches(session)
             sent_patches = 0
