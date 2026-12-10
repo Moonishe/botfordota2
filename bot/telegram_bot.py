@@ -8,7 +8,7 @@ import time
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 import aiohttp
@@ -182,7 +182,14 @@ class DotaBotApp:
         self._http_session: aiohttp.ClientSession | None = None
         self._poll_lock = asyncio.Lock()
         self._minor_buffer: list[RepoChange] = []
-        self._last_digest_ts: float = time.monotonic()
+        self._minor_window_start: float = 0.0
+        self._active_minor_msg_id: int | None = None
+        self._active_minor_changes: list[RepoChange] = []
+        self._active_minor_started_at: float = 0.0
+
+        self._active_major_msg_id: int | None = None
+        self._active_major_changes: list[RepoChange] = []
+        self._active_major_started_at: float = 0.0
         self._translate_sem = asyncio.Semaphore(2)
         self._cooldowns: dict[tuple[int, str], float] = {}
 
@@ -270,50 +277,136 @@ class DotaBotApp:
         except Exception as exc:
             logger.warning("Could not pin message %s in %s: %s", message_id, chat_id, exc)
 
-    async def _send_major_summary(self, session: aiohttp.ClientSession, changes: list[RepoChange]) -> None:
-        """Send ONE pinned post explaining the main point of major changes."""
+    async def _build_major_summary_text(self, session: aiohttp.ClientSession, changes: list[RepoChange]) -> str:
+        """Build 4096-safe HTML summary text for a batch of major changes."""
         summary = ""
         try:
             summary = await self.translator.summarize_client_updates_ru(session, changes)
         except Exception as exc:
             logger.warning("summarize_client_updates_ru failed: %s", exc)
         if not summary:
-            for ch in changes:
-                await self.handle_repo_change(ch)
-            return
+            lines = [
+                f"• <b>{html.escape(c.category_tag)}</b>: {html.escape(c.major_reason or c.diff_summary or c.message.splitlines()[0][:100])}"
+                for c in changes[:8]
+            ]
+            summary = "\n".join(lines)
+
         links = " · ".join(
-            f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[:5]
+            f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[:6]
         )
-        header_line = "🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        header_line = f"🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b> (коммитов: {len(changes)})\n━━━━━━━━━━━━━━━━━━━━\n"
         links_line = f"\n\n🔗 {links}"
         raw_sum = summary[: max(200, 3800 - len(header_line) - len(links_line))]
         escaped_sum = html.escape(raw_sum)
         while len(header_line) + len(escaped_sum) + len(links_line) + 30 > 4096 and len(raw_sum) > 100:
             raw_sum = raw_sum[: int(len(raw_sum) * 0.85)]
             escaped_sum = html.escape(raw_sum)
-        text = f"{header_line}<blockquote>{escaped_sum}</blockquote>{links_line}"
+        return f"{header_line}<blockquote>{escaped_sum}</blockquote>{links_line}"
+
+    async def _edit_group_message_safe(self, message_id: int, text: str) -> bool:
+        """Edit a group message handling 'message is not modified' and RetryAfter."""
+        for attempt in range(2):
+            try:
+                await self.bot.edit_message_text(
+                    chat_id=self.settings.telegram_chat_id,
+                    message_id=message_id,
+                    text=text,
+                    disable_web_page_preview=True,
+                )
+                return True
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return True
+                logger.warning("Could not edit message %s: %s", message_id, exc)
+                return False
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(exc.retry_after + 1)
+                    continue
+                logger.warning("Rate limited editing message %s: %s", message_id, exc)
+                return False
+            except Exception as exc:
+                logger.warning("Could not edit message %s: %s", message_id, exc)
+                return False
+        return False
+
+    async def _send_major_summary(self, session: aiohttp.ClientSession, changes: list[RepoChange]) -> None:
+        """Send or live-edit ONE pinned post merging consecutive major updates within major_merge_window_seconds."""
+        now = time.monotonic()
+        within_window = (
+            self._active_major_msg_id is not None
+            and (now - self._active_major_started_at) < self.settings.major_merge_window_seconds
+        )
+        merged_changes = list(changes)
+        if within_window and self._active_major_msg_id is not None:
+            seen = {(c.repo, c.sha) for c in self._active_major_changes}
+            added = [c for c in changes if (c.repo, c.sha) not in seen]
+            if not added:
+                return
+            merged_changes = [*self._active_major_changes, *added]
+            text = await self._build_major_summary_text(session, merged_changes)
+            if await self._edit_group_message_safe(self._active_major_msg_id, text):
+                self._active_major_changes = merged_changes
+                return
+            self._active_major_msg_id = None
+
+        text = await self._build_major_summary_text(session, merged_changes)
         msg = await self.bot.send_message(
             chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
         )
+        self._active_major_msg_id = msg.message_id
+        self._active_major_changes = merged_changes
+        self._active_major_started_at = now
         await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
 
     async def flush_minor_buffer(self, force: bool = False) -> int:
-        """Send buffered minor commits as one digest (never pinned) when due."""
+        """Wait up to 10m to merge minor commits; live-edit active digest if more arrive in the same window."""
+        now = time.monotonic()
+
+        # If we already sent a digest in the current 10-min window and new minor commits arrived, live-edit it!
+        if (
+            self._minor_buffer
+            and self._active_minor_msg_id is not None
+            and (now - self._active_minor_started_at) < self.settings.minor_digest_interval_seconds
+        ):
+            seen = {(c.repo, c.sha) for c in self._active_minor_changes}
+            added = [c for c in self._minor_buffer if (c.repo, c.sha) not in seen]
+            if not added:
+                self._minor_buffer.clear()
+                self._minor_window_start = 0.0
+                return 0
+            merged_minor = [*self._active_minor_changes, *added]
+            if await self._edit_group_message_safe(
+                self._active_minor_msg_id,
+                format_minor_changes_digest(merged_minor),
+            ):
+                self._active_minor_changes = merged_minor
+                self._minor_buffer.clear()
+                self._minor_window_start = 0.0
+                return len(added)
+            self._active_minor_msg_id = None
+
         buf = self._minor_buffer
         if not buf:
-            self._last_digest_ts = time.monotonic()
             return 0
-        due = time.monotonic() - self._last_digest_ts >= self.settings.minor_digest_interval_seconds
+        if self._minor_window_start == 0.0:
+            self._minor_window_start = now
+
+        due = (now - self._minor_window_start) >= self.settings.minor_digest_interval_seconds
         if not (force or due or len(buf) >= self.settings.minor_digest_max_commits):
             return 0
+
         batch = list(buf)
-        await self.bot.send_message(
+        msg = await self.bot.send_message(
             chat_id=self.settings.telegram_chat_id,
             text=format_minor_changes_digest(batch),
             disable_web_page_preview=True,
         )
+        self._active_minor_msg_id = msg.message_id
+        self._active_minor_changes = list(batch)
+        self._active_minor_started_at = now
         self._minor_buffer.clear()
-        self._last_digest_ts = time.monotonic()
+        self._minor_window_start = 0.0
         return len(batch)
 
     async def handle_repo_change(self, change: RepoChange) -> None:
