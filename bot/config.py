@@ -30,6 +30,8 @@ class Settings(BaseSettings):
 
     # Polling & GitHub
     poll_interval_seconds: int = Field(default=60, ge=15)
+    minor_digest_interval_seconds: int = Field(default=600, ge=30)
+    minor_digest_max_commits: int = Field(default=5, ge=1)
     github_token: str = Field(default="")
     github_repos: str = Field(default="muk-as/DOTA2_CLIENT,muk-as/DOTA2_WEB")
     major_change_files_threshold: int = Field(default=20, ge=1)

@@ -181,6 +181,8 @@ class DotaBotApp:
         self.dp.include_router(self.router)
         self._http_session: aiohttp.ClientSession | None = None
         self._poll_lock = asyncio.Lock()
+        self._minor_buffer: list[RepoChange] = []
+        self._last_digest_ts: float = time.monotonic()
         self._translate_sem = asyncio.Semaphore(2)
         self._cooldowns: dict[tuple[int, str], float] = {}
 
@@ -265,6 +267,48 @@ class DotaBotApp:
             )
         except Exception as exc:
             logger.warning("Could not pin message %s in %s: %s", message_id, chat_id, exc)
+
+    async def _send_major_summary(self, session: aiohttp.ClientSession, changes: list[RepoChange]) -> None:
+        """Send ONE pinned post explaining the main point of major changes."""
+        summary = ""
+        try:
+            summary = await self.translator.summarize_client_updates_ru(session, changes)
+        except Exception as exc:
+            logger.warning("summarize_client_updates_ru failed: %s", exc)
+        if not summary:
+            for ch in changes:
+                await self.handle_repo_change(ch)
+            return
+        links = " · ".join(
+            f'<a href="{html.escape(c.html_url)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[:5]
+        )
+        text = (
+            "🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"{html.escape(summary[:3300])}\n\n🔗 {links}"
+        )
+        msg = await self.bot.send_message(
+            chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
+        )
+        await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
+
+    async def flush_minor_buffer(self, force: bool = False) -> int:
+        """Send buffered minor commits as one digest (never pinned) when due."""
+        buf = self._minor_buffer
+        if not buf:
+            self._last_digest_ts = time.monotonic()
+            return 0
+        due = time.monotonic() - self._last_digest_ts >= self.settings.minor_digest_interval_seconds
+        if not (force or due or len(buf) >= self.settings.minor_digest_max_commits):
+            return 0
+        batch = list(buf)
+        await self.bot.send_message(
+            chat_id=self.settings.telegram_chat_id,
+            text=format_minor_changes_digest(batch),
+            disable_web_page_preview=True,
+        )
+        self._minor_buffer.clear()
+        self._last_digest_ts = time.monotonic()
+        return len(batch)
 
     async def handle_repo_change(self, change: RepoChange) -> None:
         text = format_repo_change(change)
@@ -525,21 +569,12 @@ class DotaBotApp:
             major_changes = [c for c in changes if c.is_major]
             minor_changes = [c for c in changes if not c.is_major]
 
-            for ch in major_changes:
-                await self.handle_repo_change(ch)
-                sent_commits += 1
-                await asyncio.sleep(0.5)
+            if major_changes:
+                await self._send_major_summary(session, major_changes)
+                sent_commits += len(major_changes)
 
-            if len(minor_changes) == 1:
-                await self.handle_repo_change(minor_changes[0])
-                sent_commits += 1
-            elif len(minor_changes) > 1:
-                await self.bot.send_message(
-                    chat_id=self.settings.telegram_chat_id,
-                    text=format_minor_changes_digest(minor_changes),
-                    disable_web_page_preview=True,
-                )
-                sent_commits += len(minor_changes)
+            self._minor_buffer.extend(minor_changes)
+            sent_commits += await self.flush_minor_buffer()
 
             for repo, sha in newest_sha_by_repo.items():
                 self.state.set_last_commit(repo, sha)
