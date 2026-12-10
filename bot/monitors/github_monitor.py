@@ -16,16 +16,105 @@ MAJOR_FILE_MARKERS = (
     "npc_abilities",
     "items.txt",
     "patchnotes",
-    "client.dll",
-    "server.dll",
-    "libclient",
-    "libserver",
 )
 
 IGNORED_APP_MARKERS = (
     "team fortress 2",
     "440 - team fortress",
     "232250 - team fortress",
+    "deadlock",
+    "3488080",
+    "3488100",
+    "1422450",
+    "dota 2 staging",
+    "2305270",
+    "2305290",
+    "dota 2 test",
+    "247040 - dota 2 test",
+    "counter-strike",
+)
+
+ALLOWED_STEAM_APP_IDS = (
+    "570",
+    "373310",
+)
+
+ALLOWED_DOTA_WEB_PREFIXES = (
+    "dota2_heroes",
+    "dota2_abilities",
+    "dota2_items",
+    "dota2_news",
+    "dota2_client",
+)
+
+NOISE_FILE_MARKERS = (
+    "_history_",
+    ".rabin.txt",
+    ".radata.txt",
+    ".signatures",
+)
+
+LOCALIZATION_LANGUAGES = (
+    "english",
+    "russian",
+    "schinese",
+    "tchinese",
+    "koreana",
+    "korean",
+    "japanese",
+    "french",
+    "german",
+    "spanish",
+    "latam",
+    "portuguese",
+    "brazilian",
+    "italian",
+    "polish",
+    "turkish",
+    "thai",
+    "vietnamese",
+    "ukrainian",
+    "czech",
+    "danish",
+    "dutch",
+    "finnish",
+    "greek",
+    "hungarian",
+    "norwegian",
+    "romanian",
+    "swedish",
+    "bulgarian",
+    "indonesian",
+    "arabic",
+)
+
+_LANG_SUFFIX_RE = re.compile(
+    r"_(?:" + "|".join(LOCALIZATION_LANGUAGES) + r")\.(?:txt|json)$",
+    re.IGNORECASE,
+)
+_LANG_DIR_SET = frozenset(LOCALIZATION_LANGUAGES)
+_NON_ENGLISH_LANG_DIR_SET = _LANG_DIR_SET - {"english"}
+_STEAM_APP_FILE_RE = re.compile(r"^(\d+)\s*-\s*")
+
+BINARY_DUMP_EXTENSIONS = (
+    ".dll",
+    ".so",
+    ".dylib",
+    ".exe",
+    ".pdb",
+    ".strings.txt",
+    ".vtable.txt",
+    ".exports.txt",
+    ".imports.txt",
+    ".symbols.txt",
+)
+
+BINARY_DIR_MARKERS = (
+    "/bin/win64/",
+    "/bin/win32/",
+    "/bin/linuxsteamrt64/",
+    "/bin/osx64/",
+    "game/bin/",
 )
 
 
@@ -45,18 +134,114 @@ class RepoChange:
     category_tag: str = "#dota2_update"
 
 
-def _is_ignored_commit(files: list[dict[str, Any]], message: str) -> bool:
-    """Skip non-Dota2 commits (e.g., Team Fortress 2 in muk-as/DOTA2_WEB)."""
-    non_history = [f.get("filename", "").lower() for f in files if "_history_" not in f.get("filename", "").lower()]
-    if non_history and all(any(m in fn for m in IGNORED_APP_MARKERS) for fn in non_history):
+def _is_noise_file(filename: str) -> bool:
+    """Return True for auto-generated history/binary-signature noise files."""
+    fn = filename.lower()
+    return any(marker in fn for marker in NOISE_FILE_MARKERS)
+
+
+def _is_localization_file(filename: str) -> bool:
+    """Return True for translation/localization files (bulk language updates)."""
+    fn = filename.lower().replace("\\", "/")
+    if "localization/" in fn or "/resource/tokens" in fn:
         return True
+    if _LANG_SUFFIX_RE.search(fn):
+        return True
+    parts = [p for p in fn.split("/") if p]
+    if any(part in _LANG_DIR_SET for part in parts[:-1]):
+        return True
+    return False
+
+
+def _is_binary_dump_file(filename: str) -> bool:
+    """Return True for routine binary/symbol dump files in client builds."""
+    fn = filename.lower().replace("\\", "/")
+    if any(fn.endswith(ext) for ext in BINARY_DUMP_EXTENSIONS):
+        return True
+    if any(marker in fn for marker in BINARY_DIR_MARKERS):
+        return True
+    return False
+
+
+def _is_ignored_file(filename: str) -> bool:
+    """Return True if a single file belongs to a non-Dota2 or staging Steam app."""
+    fn = filename.lower().replace("\\", "/")
+    if any(marker in fn for marker in IGNORED_APP_MARKERS):
+        return True
+
+    basename = fn.rsplit("/", 1)[-1]
+    app_match = _STEAM_APP_FILE_RE.match(basename)
+    if app_match:
+        return app_match.group(1) not in ALLOWED_STEAM_APP_IDS
+
+    if fn.startswith("steam_api/") or "/steam_api/" in fn:
+        if any(prefix in fn for prefix in ALLOWED_DOTA_WEB_PREFIXES):
+            return False
+        return not any(
+            re.search(rf"(?:^|[/\s_-]){app_id}(?:\b|\s*-)", fn)
+            for app_id in ALLOWED_STEAM_APP_IDS
+        )
+
+    return False
+
+
+def _is_ignored_commit(files: list[dict[str, Any]], message: str) -> bool:
+    """Skip non-Dota2 and staging commits (e.g., Deadlock, TF2, Dota 2 Staging)."""
+    non_history = [
+        f.get("filename", "")
+        for f in files
+        if f.get("filename") and not _is_noise_file(f.get("filename", ""))
+    ]
+    if non_history:
+        return all(_is_ignored_file(fn) for fn in non_history)
+
     msg_l = message.lower()
-    return any(m in msg_l for m in IGNORED_APP_MARKERS)
+    if any(m in msg_l for m in IGNORED_APP_MARKERS):
+        return True
+    app_match = _STEAM_APP_FILE_RE.search(msg_l)
+    if app_match and app_match.group(1) not in ALLOWED_STEAM_APP_IDS:
+        return True
+    return False
+
+
+def _extract_new_entity_name(file_info: dict[str, Any], folder: str) -> str | None:
+    """Extract hero/ability stem when a new canonical JSON file is added."""
+    if file_info.get("status") != "added":
+        return None
+    raw_name = (file_info.get("filename") or "").replace("\\", "/")
+    fn_lower = raw_name.lower()
+    if not fn_lower.endswith(".json"):
+        return None
+
+    prefix = f"{folder}/"
+    if fn_lower.startswith(prefix):
+        rel = raw_name[len(prefix):]
+    elif f"/{prefix}" in fn_lower:
+        idx = fn_lower.index(f"/{prefix}") + len(f"/{prefix}")
+        rel = raw_name[idx:]
+    else:
+        return None
+
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        return None
+    # Skip non-English translation subfolders (e.g. dota2_heroes/russian/bex.json)
+    if len(parts) > 1 and parts[0].lower() in _NON_ENGLISH_LANG_DIR_SET:
+        return None
+
+    basename = parts[-1]
+    if _LANG_SUFFIX_RE.search(basename) and not basename.lower().endswith("_english.json"):
+        return None
+    stem = basename[:-5]  # strip .json
+    return stem or None
 
 
 def summarize_commit_diff(files: list[dict[str, Any]]) -> str:
     """Extract a concise human-readable summary of what actually changed inside the commit files."""
-    meaningful = [f for f in files if "_history_" not in f.get("filename", "").lower()]
+    meaningful = [
+        f for f in files
+        if f.get("filename") and not _is_noise_file(f.get("filename", ""))
+    ]
     if not meaningful:
         return ""
 
@@ -76,6 +261,8 @@ def summarize_commit_diff(files: list[dict[str, Any]]) -> str:
             highlights.append(f"{short_name} (+{len(added)} строк)")
         elif removed and added:
             highlights.append(f"{short_name} (~{len(added)} изм.)")
+        elif f.get("status") == "added":
+            highlights.append(f"{short_name} (новый)")
         else:
             highlights.append(short_name)
 
@@ -90,8 +277,10 @@ def classify_commit(
     files_threshold: int,
 ) -> tuple[bool, str, str]:
     """Determine whether a GitHub commit is MAJOR, why, and its category tag."""
-    meaningful_files = [f for f in files if "_history_" not in f.get("filename", "").lower()]
-    files_count = len(meaningful_files)
+    meaningful_files = [
+        f for f in files
+        if f.get("filename") and not _is_noise_file(f.get("filename", ""))
+    ]
     file_names = [f.get("filename", "").lower() for f in meaningful_files]
     msg_lower = message.lower()
 
@@ -106,20 +295,55 @@ def classify_commit(
     else:
         tag = "#dota2_update"
 
-    if files_count >= files_threshold:
-        return True, f"Крупное обновление ({files_count} файлов)", tag
+    # 1. New heroes and/or new abilities (canonical JSONs added)
+    new_heroes: list[str] = []
+    new_abilities: list[str] = []
+    for f in meaningful_files:
+        hero_name = _extract_new_entity_name(f, "dota2_heroes")
+        if hero_name and hero_name not in new_heroes:
+            new_heroes.append(hero_name)
+        ability_name = _extract_new_entity_name(f, "dota2_abilities")
+        if ability_name and ability_name not in new_abilities:
+            new_abilities.append(ability_name)
+
+    if new_heroes or new_abilities:
+        reason_parts: list[str] = []
+        if new_heroes:
+            label = "Новый герой" if len(new_heroes) == 1 else "Новые герои"
+            reason_parts.append(f"{label}: {', '.join(new_heroes[:3])}")
+        if new_abilities:
+            label = "Новая способность" if len(new_abilities) == 1 else "Новые способности"
+            reason_parts.append(f"{label}: {', '.join(new_abilities[:3])}")
+        return True, "; ".join(reason_parts), tag
+
+    # 2. Brand-new English news announcement (not translations like _thai.json)
+    is_new_english_news = any(
+        fn.endswith("_english.json")
+        and f.get("status") == "added"
+        and ("dota2_news" in fn or "dota2_news" in msg_lower)
+        for f, fn in zip(meaningful_files, file_names)
+    )
+    if is_new_english_news or "dota2.com/newsentry" in msg_lower:
+        return True, "Новая новость Dota 2", tag
+
+    # 3. Substantive (non-localization, non-binary-dump) files
+    substantive_files = [
+        f for f in meaningful_files
+        if not _is_localization_file(f.get("filename", ""))
+        and not _is_binary_dump_file(f.get("filename", ""))
+    ]
+    substantive_names = [f.get("filename", "").lower() for f in substantive_files]
+    substantive_count = len(substantive_files)
 
     for marker in MAJOR_FILE_MARKERS:
-        if any(marker in fn for fn in file_names):
+        if any(marker in fn for fn in substantive_names):
             return True, f"Затронут игровой файл ({marker})", tag
 
-    # Only mark news as MAJOR if it's a brand-new English announcement (not translations like _thai.json)
-    is_new_english_news = any(fn.endswith("_english.json") and f.get("status") == "added" for f, fn in zip(meaningful_files, file_names))
-    if is_new_english_news or "dota2.com/newsentry" in msg_lower:
-        return True, "Новая официальная новость Dota 2", tag
+    if substantive_count >= files_threshold:
+        return True, f"Крупное обновление ({substantive_count} файлов)", tag
 
-    if ("570 - dota 2" in msg_lower or "373310 - dota 2 server" in msg_lower) and files_count >= 5:
-        return True, f"Обновление билда клиента/сервера ({files_count} файлов)", tag
+    if ("570 - dota 2" in msg_lower or "373310 - dota 2 server" in msg_lower) and substantive_count >= 5:
+        return True, f"Обновление билда клиента/сервера ({substantive_count} файлов)", tag
 
     return False, "", tag
 
@@ -218,6 +442,10 @@ class GitHubMonitor:
         new_entries.reverse()
         results: list[RepoChange] = []
         for sha, title, href, updated in new_entries:
+            if _is_ignored_commit([], title):
+                if not results:
+                    self.state.set_last_commit(repo, sha)
+                continue
             m = re.search(r"(\d+)\s+files?", title, re.IGNORECASE)
             files_cnt = int(m.group(1)) if m else 1
             is_major, reason, tag = classify_commit(
@@ -317,7 +545,11 @@ class GitHubMonitor:
 
             committed_at = detail.get("commit", {}).get("committer", {}).get("date", "")
             html_url = detail.get("html_url", f"https://github.com/{repo}/commit/{sha}")
-            meaningful_names = [f.get("filename", "") for f in files if "_history_" not in f.get("filename", "").lower()]
+            meaningful_names = [
+                f.get("filename", "")
+                for f in files
+                if f.get("filename") and not _is_noise_file(f.get("filename", ""))
+            ]
             diff_summary = summarize_commit_diff(files)
 
             is_major, reason, tag = classify_commit(
