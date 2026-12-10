@@ -198,7 +198,7 @@ def _is_ignored_commit(files: list[dict[str, Any]], message: str) -> bool:
     msg_l = message.lower()
     if any(m in msg_l for m in IGNORED_APP_MARKERS):
         return True
-    app_match = _STEAM_APP_FILE_RE.search(msg_l)
+    app_match = re.search(r"(?:^|\b)(\d+)\s*-\s*", msg_l)
     if app_match and app_match.group(1) not in ALLOWED_STEAM_APP_IDS:
         return True
     return False

@@ -205,6 +205,8 @@ class DotaBotApp:
         actor_id = message.from_user.id if message.from_user else message.chat.id
         key = (actor_id, command_name)
         now = time.monotonic()
+        if len(self._cooldowns) > 500:
+            self._cooldowns = {k: v for k, v in self._cooldowns.items() if v > now}
         until = self._cooldowns.get(key, 0.0)
         if now < until:
             return max(1, int(until - now))
@@ -280,12 +282,16 @@ class DotaBotApp:
                 await self.handle_repo_change(ch)
             return
         links = " · ".join(
-            f'<a href="{html.escape(c.html_url)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[:5]
+            f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[:5]
         )
-        text = (
-            "🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-            f"{html.escape(summary[:3300])}\n\n🔗 {links}"
-        )
+        header_line = "🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        links_line = f"\n\n🔗 {links}"
+        raw_sum = summary[: max(200, 3800 - len(header_line) - len(links_line))]
+        escaped_sum = html.escape(raw_sum)
+        while len(header_line) + len(escaped_sum) + len(links_line) + 30 > 4096 and len(raw_sum) > 100:
+            raw_sum = raw_sum[: int(len(raw_sum) * 0.85)]
+            escaped_sum = html.escape(raw_sum)
+        text = f"{header_line}<blockquote>{escaped_sum}</blockquote>{links_line}"
         msg = await self.bot.send_message(
             chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
         )
@@ -573,7 +579,12 @@ class DotaBotApp:
                 await self._send_major_summary(session, major_changes)
                 sent_commits += len(major_changes)
 
-            self._minor_buffer.extend(minor_changes)
+            if minor_changes:
+                seen_minor = {(c.repo, c.sha) for c in self._minor_buffer}
+                for c in minor_changes:
+                    if (c.repo, c.sha) not in seen_minor:
+                        self._minor_buffer.append(c)
+                        seen_minor.add((c.repo, c.sha))
             sent_commits += await self.flush_minor_buffer()
 
             for repo, sha in newest_sha_by_repo.items():
@@ -682,13 +693,15 @@ class DotaBotApp:
             await message.answer(f"Патч <code>{html.escape(version)}</code> не найден.")
             return
 
+        latest_ver = await self.dota_monitor.get_latest_patch_version(self._http_session)
         in_target_group = str(message.chat.id) == str(self.settings.telegram_chat_id)
+        should_pin = in_target_group and (not latest_ver or patch.patch_number == latest_ver)
         async with self._translate_sem:
             await self.process_and_send_patch(
                 self._http_session,
                 patch,
                 target_chat_id=message.chat.id,
-                pin=in_target_group,
+                pin=should_pin,
             )
 
     async def cmd_news(self, message: Message, command: CommandObject) -> None:

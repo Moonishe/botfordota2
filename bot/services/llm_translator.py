@@ -410,7 +410,7 @@ class LLMTranslator:
                 recent_context.append((en_s, ru_s))
             return ru_chunk, used_route
         except Exception as exc:
-            if len(chunk) > 1:
+            if len(chunk) > 1 and isinstance(exc, (ValueError, json.JSONDecodeError, asyncio.TimeoutError)):
                 mid = len(chunk) // 2
                 logger.warning("Chunk of %d failed (%s); splitting into %d + %d...", len(chunk), exc, mid, len(chunk) - mid)
                 left_ru, route_l = await self._translate_chunk_resilient(session, chunk[:mid], context_hint, recent_context)
