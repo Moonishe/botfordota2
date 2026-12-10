@@ -53,8 +53,6 @@ class StateStore:
         seen = self.data.setdefault("seen_patches", [])
         if patch_number not in seen:
             seen.append(patch_number)
-            if len(seen) > 200:
-                self.data["seen_patches"] = seen[-200:]
             self.save()
 
     def is_news_seen(self, gid: str) -> bool:
@@ -95,6 +93,10 @@ class StateStore:
                 dislikes.append(user_id)
                 status = "👎 Учли! Будем улучшать перевод"
 
+        if len(fb) > 200:
+            oldest_keys = list(fb.keys())[: len(fb) - 200]
+            for k in oldest_keys:
+                fb.pop(k, None)
         self.save()
         return len(likes), len(dislikes), status
 

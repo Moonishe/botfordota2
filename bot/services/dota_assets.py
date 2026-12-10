@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import logging
+import time
 from typing import Any
 
 import aiohttp
@@ -52,18 +53,18 @@ class DotaAssets:
         self.heroes: dict[int, HeroMeta] = {}
         self.items: dict[int, AbilityMeta] = {}
         self.abilities: dict[int, AbilityMeta] = {}
-        self._loaded = False
+        self._loaded_at: float = 0.0
 
     async def ensure_loaded(self, session: aiohttp.ClientSession, force: bool = False) -> None:
-        if self._loaded and not force:
+        if not force and self._loaded_at and (time.monotonic() - self._loaded_at) < 3600:
             return
-        await self._load_heroes(session)
-        await self._load_items(session)
+        ok_h = await self._load_heroes(session)
+        ok_i = await self._load_items(session)
         await self._load_abilities(session)
-        if self.heroes and self.items:
-            self._loaded = True
+        if ok_h and ok_i:
+            self._loaded_at = time.monotonic()
         else:
-            logger.warning("DotaAssets incomplete (heroes=%d, items=%d); will retry later.", len(self.heroes), len(self.items))
+            logger.warning("DotaAssets refresh incomplete (ok_h=%s, ok_i=%s); will retry later.", ok_h, ok_i)
 
     async def _fetch_json(self, session: aiohttp.ClientSession, url: str) -> dict[str, Any]:
         try:
@@ -79,9 +80,10 @@ class DotaAssets:
             logger.warning("Failed to fetch %s: %s", url, exc)
             return {}
 
-    async def _load_heroes(self, session: aiohttp.ClientSession) -> None:
+    async def _load_heroes(self, session: aiohttp.ClientSession) -> bool:
         data = await self._fetch_json(session, self.HERO_LIST_URL)
-        for h in data.get("result", {}).get("data", {}).get("heroes", []):
+        heroes = data.get("result", {}).get("data", {}).get("heroes", [])
+        for h in heroes:
             hid = int(h["id"])
             raw_name = str(h.get("name", ""))
             slug = raw_name.removeprefix("npc_dota_hero_")
@@ -91,10 +93,12 @@ class DotaAssets:
                 name_ru=str(h.get("name_loc") or h.get("name_english_loc") or slug),
                 primary_attr=int(h.get("primary_attr", 0)),
             )
+        return bool(heroes)
 
-    async def _load_items(self, session: aiohttp.ClientSession) -> None:
+    async def _load_items(self, session: aiohttp.ClientSession) -> bool:
         data = await self._fetch_json(session, self.ITEM_LIST_URL)
-        for item in data.get("result", {}).get("data", {}).get("itemabilities", []):
+        items = data.get("result", {}).get("data", {}).get("itemabilities", [])
+        for item in items:
             aid = int(item["id"])
             raw_name = str(item.get("name", ""))
             self.items[aid] = AbilityMeta(
@@ -103,6 +107,7 @@ class DotaAssets:
                 name_ru=str(item.get("name_loc") or item.get("name_english_loc") or raw_name),
                 is_item=True,
             )
+        return bool(items)
 
     async def _load_abilities(self, session: aiohttp.ClientSession) -> None:
         data = await self._fetch_json(session, self.ABILITY_LIST_URL)

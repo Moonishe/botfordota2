@@ -294,7 +294,14 @@ class LLMTranslator:
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
-            return data["choices"][0]["message"]["content"].strip()
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError(f"Malformed OpenAI choices from {route.provider}/{route.model}")
+            msg = choices[0].get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError(f"Empty or null content from {route.provider}/{route.model}")
+            return content.strip()
 
     async def _call_anthropic(
         self,
@@ -327,8 +334,15 @@ class LLMTranslator:
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
-            blocks = data.get("content", [])
-            return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            blocks = data.get("content") if isinstance(data, dict) else None
+            if not isinstance(blocks, list):
+                raise ValueError(f"Malformed Anthropic content from {route.provider}/{route.model}")
+            text = "".join(
+                b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+            ).strip()
+            if not text:
+                raise ValueError(f"Empty Anthropic content from {route.provider}/{route.model}")
+            return text
 
     @staticmethod
     def _extract_json(raw: str) -> Any:
@@ -644,7 +658,7 @@ class LLMTranslator:
             return fallback
 
         blocks: list[str] = []
-        for i, ch in enumerate(changes[:12], 1):
+        for i, ch in enumerate(changes[-12:], 1):
             files = [str(f) for f in (getattr(ch, "file_names", None) or [])][:15]
             diff_snippet = str(getattr(ch, "diff_snippet", "") or "")[:350]
             blocks.append(

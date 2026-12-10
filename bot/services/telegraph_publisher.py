@@ -131,6 +131,17 @@ class TelegraphPublisher:
         if item_nodes:
             sections.append([_node("h3", "🛡 ПРЕДМЕТЫ"), *item_nodes])
 
+        # Neutral creeps
+        creep_nodes: list[dict[str, Any]] = []
+        for c in patch_data.get("neutral_creeps", []):
+            c_name = str(c.get("name", "") or f"Крупный/нейтральный крип #{c.get('creep_id', '')}").strip()
+            ul_c = self._notes_to_ul(c.get("creep_notes", []))
+            if ul_c:
+                creep_nodes.append(_node("h4", c_name))
+                creep_nodes.append(ul_c)
+        if creep_nodes:
+            sections.append([_node("h3", "🐾 НЕЙТРАЛЬНЫЕ КРИПЫ"), *creep_nodes])
+
         # Heroes (1 section per hero so we can split cleanly between heroes)
         for h in patch_data.get("heroes", []):
             hero_meta = assets.get_hero(int(h.get("hero_id", 0)))
@@ -191,18 +202,18 @@ class TelegraphPublisher:
         session: aiohttp.ClientSession,
         patch_data: dict[str, Any],
         assets: DotaAssets,
-    ) -> list[tuple[str, str]]:
-        """Publish full translated patch to telegra.ph. Returns list of (title, url)."""
+    ) -> tuple[list[tuple[str, str]], int]:
+        """Publish full translated patch to telegra.ph. Returns ([(title, url)], total_parts)."""
         token = await self._get_token(session)
         if not token:
-            return []
+            return [], 0
         pages = self._build_patch_chunks(patch_data, assets)
         urls: list[tuple[str, str]] = []
         for title, nodes in pages:
             url = await self._create_page(session, token, title, nodes)
             if url:
                 urls.append((title, url))
-        return urls
+        return urls, len(pages)
 
     async def publish_news(
         self,

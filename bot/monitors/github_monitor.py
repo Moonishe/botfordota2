@@ -294,6 +294,9 @@ def extract_diff_snippet(files: list[dict[str, Any]], max_chars: int = 400) -> s
             continue
         block = f"[{short_fn}] " + " | ".join(x[:90] for x in file_changes)
         if used + len(block) > max_chars:
+            remaining = max_chars - used
+            if remaining > 30:
+                lines.append(block[:remaining])
             break
         lines.append(block)
         used += len(block) + 1
@@ -530,8 +533,11 @@ class GitHubMonitor:
                 return await self._poll_repo_atom(session, repo)
             if not isinstance(commits, list) or not commits:
                 break
-            if page == 1 and new_etag:
-                self._etags[repo] = new_etag
+            if page == 1 and new_etag and last_seen is not None:
+                # Tentative; cleared below if any commit detail fails
+                pending_etag = new_etag
+            else:
+                pending_etag = None
 
             if last_seen is None:
                 # First run: seed current head without flooding
@@ -558,20 +564,25 @@ class GitHubMonitor:
         # Process oldest to newest
         new_commits.reverse()
         results: list[RepoChange] = []
+        detail_failed = False
 
         for c in new_commits:
             sha = c["sha"]
             detail, _, _ = await self._get_json(session, f"{self.BASE_URL}/repos/{repo}/commits/{sha}")
             if not detail:
                 logger.warning("Stopping %s poll at %s due to missing commit details.", repo, sha[:7])
+                detail_failed = True
                 break
 
-            files = detail.get("files", [])
+            raw_files = detail.get("files", [])
             msg = detail.get("commit", {}).get("message", "").strip()
-            if _is_ignored_commit(files, msg):
+            if _is_ignored_commit(raw_files, msg):
                 if not results:
                     self.state.set_last_commit(repo, sha)
                 continue
+
+            # Filter out ignored app files in mixed commits
+            files = [f for f in raw_files if not _is_ignored_file(f.get("filename", ""))] or raw_files
 
             committed_at = detail.get("commit", {}).get("committer", {}).get("date", "")
             html_url = detail.get("html_url", f"https://github.com/{repo}/commit/{sha}")
@@ -607,5 +618,10 @@ class GitHubMonitor:
                     category_tag=tag,
                 )
             )
+
+        if detail_failed:
+            self._etags.pop(repo, None)
+        elif not results and pending_etag:
+            self._etags[repo] = pending_etag
 
         return results

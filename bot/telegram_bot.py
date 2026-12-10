@@ -91,9 +91,14 @@ def format_patch_article_html(
     return header_str + "\n" + "\n".join(sections_html) + footer
 
 
+def _first_line(text: str, fallback: str = "Обновление") -> str:
+    lines = text.splitlines()
+    return lines[0] if lines else fallback
+
+
 def format_repo_change(change: RepoChange) -> str:
     badge = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>" if change.is_major else "📦 <b>ОБНОВЛЕНИЕ КЛИЕНТА / ВЕБА</b>"
-    msg_escaped = html.escape(change.message.splitlines()[0][:240])
+    msg_escaped = html.escape(_first_line(change.message)[:240])
     diff_line = f"\n📝 <b>Что изменилось:</b> <code>{html.escape(change.diff_summary[:300])}</code>" if change.diff_summary else ""
     reason_line = f"\n⚠️ <b>Причина:</b> {html.escape(change.major_reason[:120])}" if change.major_reason else ""
 
@@ -146,7 +151,7 @@ def format_minor_changes_digest(changes: list[RepoChange], llm_summary: str = ""
     lines: list[str] = []
     used = 0
     for ch in changes[:15]:
-        first_line = ch.message.splitlines()[0][:80]
+        first_line = _first_line(ch.message)[:80]
         summary = ch.diff_summary or first_line
         entry = (
             f"• <b>{html.escape(ch.category_tag)}</b> — {html.escape(summary[:140])} "
@@ -194,6 +199,7 @@ class DotaBotApp:
         self.dp.include_router(self.router)
         self._http_session: aiohttp.ClientSession | None = None
         self._poll_lock = asyncio.Lock()
+        self._file_lock = asyncio.Lock()
         self._minor_buffer: list[RepoChange] = []
         self._minor_window_start: float = 0.0
         self._active_minor_msg_id: int | None = None
@@ -269,6 +275,10 @@ class DotaBotApp:
             return
 
         _, _, status_text = self.state.toggle_feedback(msg_key, callback.from_user.id, vote)
+        try:
+            await callback.answer(status_text)
+        except Exception:
+            pass
         if callback.message:
             try:
                 await callback.message.edit_reply_markup(
@@ -276,7 +286,6 @@ class DotaBotApp:
                 )
             except Exception:
                 pass
-        await callback.answer(status_text)
 
     async def _pin_safe(self, chat_id: str | int, message_id: int) -> None:
         if not self.settings.auto_pin_enabled:
@@ -299,13 +308,13 @@ class DotaBotApp:
             logger.warning("summarize_client_updates_ru failed: %s", exc)
         if not summary:
             lines = [
-                f"• <b>{html.escape(c.category_tag)}</b>: {html.escape(c.major_reason or c.diff_summary or c.message.splitlines()[0][:100])}"
+                f"• <b>{html.escape(c.category_tag)}</b>: {html.escape(c.major_reason or c.diff_summary or _first_line(c.message)[:100])}"
                 for c in changes[:8]
             ]
             summary = "\n".join(lines)
 
         links = " · ".join(
-            f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[:6]
+            f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[-6:]
         )
         header_line = f"🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b> (коммитов: {len(changes)})\n━━━━━━━━━━━━━━━━━━━━\n"
         links_line = f"\n\n🔗 {links}"
@@ -538,17 +547,21 @@ class DotaBotApp:
             patch.raw_data,
             progress_cb=on_progress,
         )
-        html_path = self.renderer.render_patch(translated)
-        tg_pages = await self.telegraph.publish_patch(session, translated, self.assets)
+        tg_pages, tg_total = await self.telegraph.publish_patch(session, translated, self.assets)
 
         tg_links_block = ""
         if tg_pages:
             links = [f'• <a href="{html.escape(u, quote=True)}">{html.escape(t)}</a>' for t, u in tg_pages]
-            tg_links_block = "\n\n📖 <b>Полный патч в Telegraph (Instant View):</b>\n" + "\n".join(links)
+            tg_header = (
+                "📖 <b>Полный патч в Telegraph (Instant View):</b>\n"
+                if len(tg_pages) == tg_total
+                else f"⚠️ <b>Патч в Telegraph (опубликовано {len(tg_pages)} из {tg_total} частей):</b>\n"
+            )
+            tg_links_block = f"\n\n{tg_header}" + "\n".join(links)
             # Update the earlier Telegram article with the Telegraph Instant View links
             final_article = article_text.replace(
                 "⏳ <i>Полная HTML-версия патча уже готовится...</i>",
-                "📖 <b>Полный патч (все герои и предметы):</b>\n" + "\n".join(links),
+                tg_header + "\n".join(links),
             )
             if len(final_article) <= 4096:
                 try:
@@ -575,12 +588,14 @@ class DotaBotApp:
         else:
             caption = base_caption
         msg_key = f"patch_{patch.patch_number}"
-        doc_msg = await self._send_document_safe(
-            chat_id=target_chat_id,
-            document=FSInputFile(html_path),
-            caption=caption,
-            reply_markup=self.build_feedback_keyboard(msg_key),
-        )
+        async with self._file_lock:
+            html_path = self.renderer.render_patch(translated)
+            doc_msg = await self._send_document_safe(
+                chat_id=target_chat_id,
+                document=FSInputFile(html_path),
+                caption=caption,
+                reply_markup=self.build_feedback_keyboard(msg_key),
+            )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
         await self._edit_status_safe(
@@ -672,12 +687,33 @@ class DotaBotApp:
             caption = f"{title_html}<blockquote expandable>{body_preview}</blockquote>{route_info}"
             msg_key = digest_gid
 
-        msg = await self._send_document_safe(
-            chat_id=target_chat_id,
-            document=FSInputFile(html_path),
-            caption=caption,
-            reply_markup=self.build_feedback_keyboard(msg_key),
-        )
+        async with self._file_lock:
+            if len(items) == 1:
+                html_path = self.renderer.render_news(
+                    gid=item.gid,
+                    title_ru=tr["title_ru"],
+                    subtitle_ru=tr["subtitle_ru"],
+                    body_html_ru=tr["body_html_ru"],
+                    source_url=item.url,
+                    timestamp=item.date,
+                    slug_hint=item.title,
+                )
+            else:
+                html_path = self.renderer.render_news(
+                    gid=digest_gid,
+                    title_ru=digest_title,
+                    subtitle_ru="Сводка всех новых официальных анонсов и событий",
+                    body_html_ru=combined_body,
+                    source_url=translated_parts[-1]["url"],
+                    timestamp=items[-1].date,
+                    slug_hint=f"dota2_digest_{items[-1].title}",
+                )
+            msg = await self._send_document_safe(
+                chat_id=target_chat_id,
+                document=FSInputFile(html_path),
+                caption=caption,
+                reply_markup=self.build_feedback_keyboard(msg_key),
+            )
         if pin:
             await self._pin_safe(target_chat_id, msg.message_id)
         return html_path
@@ -787,12 +823,16 @@ class DotaBotApp:
             await message.answer("Проверка уже выполняется, подождите...")
             return
         await message.answer("Проверяю обновления...")
-        stats = await self.run_poll_cycle(self._http_session)
-        await message.answer(
-            f"Готово: коммитов — <b>{stats['commits']}</b>, "
-            f"патчей — <b>{stats['patches']}</b>, "
-            f"новостей — <b>{stats['news']}</b>."
-        )
+        try:
+            stats = await self.run_poll_cycle(self._http_session)
+            await message.answer(
+                f"Готово: коммитов — <b>{stats['commits']}</b>, "
+                f"патчей — <b>{stats['patches']}</b>, "
+                f"новостей — <b>{stats['news']}</b>."
+            )
+        except Exception as exc:
+            logger.exception("Failed /check_now command: %s", exc)
+            await message.answer("❌ Ошибка при проверке обновлений, попробуй позже.")
 
     async def cmd_patch(self, message: Message, command: CommandObject) -> None:
         remaining = self._check_cooldown(message, "patch")
@@ -800,28 +840,32 @@ class DotaBotApp:
             await message.answer(f"⏳ Подожди ещё <b>{remaining} сек.</b> перед повторным вызовом <code>/patch</code>.")
             return
         assert self._http_session is not None
-        version = (command.args or "").strip()
-        if not version:
-            version = await self.dota_monitor.get_latest_patch_version(self._http_session) or ""
-        if not version:
-            await message.answer("Не удалось определить версию патча.")
-            return
+        try:
+            version = (command.args or "").strip()
+            if not version:
+                version = await self.dota_monitor.get_latest_patch_version(self._http_session) or ""
+            if not version:
+                await message.answer("Не удалось определить версию патча.")
+                return
 
-        patch = await self.dota_monitor.fetch_patch_details(self._http_session, version)
-        if not patch:
-            await message.answer(f"Патч <code>{html.escape(version)}</code> не найден.")
-            return
+            patch = await self.dota_monitor.fetch_patch_details(self._http_session, version)
+            if not patch:
+                await message.answer(f"Патч <code>{html.escape(version)}</code> не найден.")
+                return
 
-        latest_ver = await self.dota_monitor.get_latest_patch_version(self._http_session)
-        in_target_group = str(message.chat.id) == str(self.settings.telegram_chat_id)
-        should_pin = in_target_group and (not latest_ver or patch.patch_number == latest_ver)
-        async with self._translate_sem:
-            await self.process_and_send_patch(
-                self._http_session,
-                patch,
-                target_chat_id=message.chat.id,
-                pin=should_pin,
-            )
+            latest_ver = await self.dota_monitor.get_latest_patch_version(self._http_session)
+            in_target_group = str(message.chat.id) == str(self.settings.telegram_chat_id)
+            should_pin = in_target_group and (not latest_ver or patch.patch_number == latest_ver)
+            async with self._translate_sem:
+                await self.process_and_send_patch(
+                    self._http_session,
+                    patch,
+                    target_chat_id=message.chat.id,
+                    pin=should_pin,
+                )
+        except Exception as exc:
+            logger.exception("Failed /patch command: %s", exc)
+            await message.answer("❌ Не удалось обработать патч, попробуй позже.")
 
     async def cmd_news(self, message: Message, command: CommandObject) -> None:
         remaining = self._check_cooldown(message, "news")
