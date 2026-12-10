@@ -105,6 +105,95 @@ SYSTEM_PROMPT_NEWS = (
 )
 
 
+SYSTEM_PROMPT_CLIENT_UPDATES = (
+    "Ты аналитик датамайнинга Dota 2 для Telegram-канала. На вход — пачка git-коммитов из репозиториев, "
+    "отслеживающих клиент/веб Dota 2 (заголовок коммита, причина важности, сводка диффа, имена файлов).\n"
+    "Объясни ГЛАВНУЮ СУТЬ обновления: что реально произошло (новый герой, способность, предмет, акт/ивент, "
+    "новость, обновление билда клиента и какие области затронуты).\n"
+    "Правила:\n"
+    "1. От 2 до 5 коротких пунктов на русском, каждый до 160 символов. Без воды, без повторов, без ссылок, "
+    "без хэштегов, без эмодзи, без HTML/markdown.\n"
+    "2. Названия героев, способностей, предметов и ивентов оставляй на английском (Bex, bex_engorge, Blink Dagger).\n"
+    "3. Не выдумывай то, чего нет во входных данных. Если суть неясна — честно опиши, какие области файлов затронуты.\n"
+    "4. Верни СТРОГО валидный JSON-объект: {\"bullets\": [\"пункт 1\", \"пункт 2\", ...]}"
+)
+
+_CLIENT_AREA_MARKERS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("act", "event", "battlepass", "battle_pass", "season", "crownfall", "compendium"), "акты/ивенты"),
+    (("hero",), "герои"),
+    (("abilit", "spell"), "способности"),
+    (("item",), "предметы"),
+    (("cosmetic", "econ", "wearable"), "косметика"),
+    (("map", "terrain"), "карта"),
+    (("localization", "resource/", "_english", "strings"), "локализация/тексты"),
+    (("panorama", "/ui", "layout", "styles"), "интерфейс"),
+)
+
+
+def _clean_bullet(text: str) -> str:
+    return re.sub(r"^[\s•\-\*\u2022\d\.\)]+", "", str(text)).strip()
+
+
+def build_client_updates_fallback_ru(changes: list[Any]) -> str:
+    """Deterministic Russian 2-5 bullet summary of RepoChange items (used when LLM is unavailable)."""
+    bullets: list[str] = []
+    all_files: list[str] = []
+    for ch in changes:
+        all_files.extend(str(f).lower() for f in (getattr(ch, "file_names", None) or []))
+
+    # New hero / ability detection from file stems such as bex.json + bex_engorge.json
+    stems: list[str] = []
+    for fn in all_files:
+        base = fn.rsplit("/", 1)[-1]
+        if base.endswith(".json") or base.endswith(".txt") or base.endswith(".vdata"):
+            stem = base.rsplit(".", 1)[0]
+            if re.fullmatch(r"[a-z][a-z0-9_]*", stem) and "_history_" not in stem:
+                stems.append(stem)
+    hero_like = [s for s in dict.fromkeys(stems) if "_" not in s and any(o.startswith(s + "_") for o in stems)]
+    for hero in hero_like[:2]:
+        abilities = [s for s in dict.fromkeys(stems) if s.startswith(hero + "_")][:3]
+        bullets.append(
+            f"Добавлены файлы героя {hero.capitalize()}"
+            + (f" и способностей: {', '.join(abilities)}" if abilities else "")
+        )
+
+    for ch in changes:
+        if len(bullets) >= 5:
+            break
+        repo = str(getattr(ch, "repo", "") or "")
+        msg = str(getattr(ch, "message", "") or "").strip().splitlines()[0] if getattr(ch, "message", "") else ""
+        files_count = int(getattr(ch, "files_changed", 0) or len(getattr(ch, "file_names", None) or []))
+        reason = str(getattr(ch, "major_reason", "") or "")
+        build = re.match(r"^\s*(\d{3,6})\b", msg)
+        msg_l = msg.lower()
+        names_l = [str(f).lower() for f in (getattr(ch, "file_names", None) or [])]
+        if "dota2_news" in msg_l or any("dota2_news" in f for f in names_l) or "новост" in reason.lower():
+            bullets.append("Опубликована новая официальная новость/анонс Dota 2")
+        elif build:
+            where = "клиент" if "client" in repo.lower() else "веб-данные"
+            bullets.append(
+                f"Обновлён {where} Dota 2 до билда {build.group(1)}"
+                + (f": изменено файлов — {files_count}" if files_count else "")
+            )
+        elif reason:
+            bullets.append(reason.rstrip("."))
+        diff = str(getattr(ch, "diff_summary", "") or "")
+        if diff and len(bullets) < 5 and "→" in diff:
+            bullets.append(f"Изменения: {diff[:150]}")
+
+    areas: list[str] = []
+    for markers, label in _CLIENT_AREA_MARKERS:
+        if any(any(m in fn for m in markers) for fn in all_files):
+            areas.append(label)
+    if areas and len(bullets) < 5:
+        bullets.append("Затронуты файлы: " + ", ".join(areas[:5]))
+
+    deduped = list(dict.fromkeys(b for b in bullets if b))[:5]
+    if not deduped:
+        deduped = [f"Обновление файлов Dota 2 ({len(changes)} коммит(ов)) без явных игровых изменений"]
+    return "\n".join(f"• {b}" for b in deduped)
+
+
 class LLMTranslator:
     """Async translator with descending multi-provider & multi-model rerouting."""
 
@@ -537,3 +626,51 @@ class LLMTranslator:
             "summary_ru": contents[:350],
             "body_html_ru": f"<p>{html.escape(contents)}</p>",
         }
+
+    async def summarize_client_updates_ru(
+        self,
+        session: aiohttp.ClientSession,
+        changes: list[Any],
+    ) -> str:
+        """Explain the MAIN POINT of a batch of RepoChange items as 2-5 plain-text Russian bullets ("• ...").
+
+        Output is plain text (not HTML) — callers must html.escape() it before sending with parse_mode=HTML.
+        Falls back to a deterministic summary when the LLM is not configured or every route fails.
+        """
+        if not changes:
+            return ""
+        fallback = build_client_updates_fallback_ru(changes)
+        if not self.is_configured:
+            return fallback
+
+        blocks: list[str] = []
+        for i, ch in enumerate(changes[:12], 1):
+            files = [str(f) for f in (getattr(ch, "file_names", None) or [])][:15]
+            blocks.append(
+                f"[{i}] repo: {getattr(ch, 'repo', '')}\n"
+                f"commit: {str(getattr(ch, 'message', '') or '').strip()[:300]}\n"
+                f"files_changed: {getattr(ch, 'files_changed', len(files))}\n"
+                f"major_reason: {getattr(ch, 'major_reason', '') or '-'}\n"
+                f"diff_summary: {str(getattr(ch, 'diff_summary', '') or '-')[:400]}\n"
+                f"files: {', '.join(files) or '-'}"
+            )
+        prompt = "Коммиты:\n\n" + "\n\n".join(blocks)[:8000]
+
+        def _valid(p: Any) -> bool:
+            return (
+                isinstance(p, dict)
+                and isinstance(p.get("bullets"), list)
+                and 1 <= len([b for b in p["bullets"] if isinstance(b, str) and _clean_bullet(b)]) <= 8
+            )
+
+        try:
+            parsed, _ = await self._call_llm_validated(
+                session, SYSTEM_PROMPT_CLIENT_UPDATES, prompt, validator=_valid, max_tokens=800
+            )
+            bullets = [_clean_bullet(b)[:200] for b in parsed["bullets"] if isinstance(b, str) and _clean_bullet(b)]
+            bullets = list(dict.fromkeys(bullets))[:5]
+            if bullets:
+                return "\n".join(f"• {b}" for b in bullets)
+        except Exception as exc:
+            logger.warning("Failed summarizing client updates via LLM, using fallback: %s", exc)
+        return fallback
