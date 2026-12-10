@@ -646,6 +646,7 @@ class LLMTranslator:
         blocks: list[str] = []
         for i, ch in enumerate(changes[:12], 1):
             files = [str(f) for f in (getattr(ch, "file_names", None) or [])][:15]
+            diff_snippet = str(getattr(ch, "diff_snippet", "") or "")[:350]
             blocks.append(
                 f"[{i}] repo: {getattr(ch, 'repo', '')}\n"
                 f"commit: {str(getattr(ch, 'message', '') or '').strip()[:300]}\n"
@@ -653,6 +654,7 @@ class LLMTranslator:
                 f"major_reason: {getattr(ch, 'major_reason', '') or '-'}\n"
                 f"diff_summary: {str(getattr(ch, 'diff_summary', '') or '-')[:400]}\n"
                 f"files: {', '.join(files) or '-'}"
+                + (f"\npatch_snippet: {diff_snippet}" if diff_snippet else "")
             )
         prompt = "Коммиты:\n\n" + "\n\n".join(blocks)[:8000]
 

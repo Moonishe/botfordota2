@@ -129,6 +129,7 @@ class RepoChange:
     files_changed: int
     file_names: list[str] = field(default_factory=list)
     diff_summary: str = ""
+    diff_snippet: str = ""
     is_major: bool = False
     major_reason: str = ""
     category_tag: str = "#dota2_update"
@@ -268,6 +269,35 @@ def summarize_commit_diff(files: list[dict[str, Any]]) -> str:
 
     extra = f" (+ ещё {len(meaningful) - len(highlights)})" if len(meaningful) > len(highlights) else ""
     return "; ".join(highlights) + extra
+
+
+def extract_diff_snippet(files: list[dict[str, Any]], max_chars: int = 400) -> str:
+    """Extract compact +/- lines from GitHub patches so LLM sees what actually changed inside files."""
+    lines: list[str] = []
+    used = 0
+    for f in files:
+        fn = f.get("filename", "")
+        if _is_noise_file(fn) or _is_binary_dump_file(fn) or _is_ignored_file(fn):
+            continue
+        patch = f.get("patch", "") or ""
+        if not patch:
+            continue
+        short_fn = fn.rsplit("/", 1)[-1]
+        file_changes = [
+            ln.strip()
+            for ln in patch.splitlines()
+            if (ln.startswith("+") or ln.startswith("-"))
+            and not ln.startswith(("+++", "---"))
+            and len(ln.strip()) > 2
+        ][:6]
+        if not file_changes:
+            continue
+        block = f"[{short_fn}] " + " | ".join(x[:90] for x in file_changes)
+        if used + len(block) > max_chars:
+            break
+        lines.append(block)
+        used += len(block) + 1
+    return "\n".join(lines)
 
 
 def classify_commit(
@@ -551,6 +581,7 @@ class GitHubMonitor:
                 if f.get("filename") and not _is_noise_file(f.get("filename", ""))
             ]
             diff_summary = summarize_commit_diff(files)
+            diff_snippet = extract_diff_snippet(files)
 
             is_major, reason, tag = classify_commit(
                 repo=repo,
@@ -570,6 +601,7 @@ class GitHubMonitor:
                     files_changed=len(meaningful_names) or len(files),
                     file_names=meaningful_names[:15],
                     diff_summary=diff_summary,
+                    diff_snippet=diff_snippet,
                     is_major=is_major,
                     major_reason=reason,
                     category_tag=tag,

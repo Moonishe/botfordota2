@@ -128,8 +128,21 @@ def format_repo_change(change: RepoChange) -> str:
     return result
 
 
-def format_minor_changes_digest(changes: list[RepoChange]) -> str:
+def format_minor_changes_digest(changes: list[RepoChange], llm_summary: str = "") -> str:
     """Group multiple minor GitHub commits into one compact, readable Telegram post."""
+    links = " · ".join(
+        f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.short_sha)}</a>' for c in changes[:8]
+    )
+    if llm_summary.strip():
+        header = f"📦 <b>МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2 ({len(changes)})</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        footer = f"\n\n🔗 {links}"
+        raw_sum = llm_summary.strip()[: max(200, 3800 - len(header) - len(footer))]
+        escaped = html.escape(raw_sum)
+        while len(header) + len(escaped) + len(footer) + 30 > 4096 and len(raw_sum) > 100:
+            raw_sum = raw_sum[: int(len(raw_sum) * 0.85)]
+            escaped = html.escape(raw_sum)
+        return f"{header}<blockquote>{escaped}</blockquote>{footer}"
+
     lines: list[str] = []
     used = 0
     for ch in changes[:15]:
@@ -359,9 +372,22 @@ class DotaBotApp:
         self._active_major_started_at = now
         await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
 
-    async def flush_minor_buffer(self, force: bool = False) -> int:
-        """Wait up to 10m to merge minor commits; live-edit active digest if more arrive in the same window."""
+    async def flush_minor_buffer(
+        self,
+        session: aiohttp.ClientSession | None = None,
+        force: bool = False,
+    ) -> int:
+        """Wait up to 10m to merge minor commits; live-edit active digest with LLM summary if more arrive."""
         now = time.monotonic()
+
+        async def _render_minor_text(items: list[RepoChange]) -> str:
+            llm_sum = ""
+            if session is not None:
+                try:
+                    llm_sum = await self.translator.summarize_client_updates_ru(session, items)
+                except Exception as exc:
+                    logger.warning("Minor LLM summary failed: %s", exc)
+            return format_minor_changes_digest(items, llm_summary=llm_sum)
 
         # If we already sent a digest in the current 10-min window and new minor commits arrived, live-edit it!
         if (
@@ -378,7 +404,7 @@ class DotaBotApp:
             merged_minor = [*self._active_minor_changes, *added]
             if await self._edit_group_message_safe(
                 self._active_minor_msg_id,
-                format_minor_changes_digest(merged_minor),
+                await _render_minor_text(merged_minor),
             ):
                 self._active_minor_changes = merged_minor
                 self._minor_buffer.clear()
@@ -399,7 +425,7 @@ class DotaBotApp:
         batch = list(buf)
         msg = await self.bot.send_message(
             chat_id=self.settings.telegram_chat_id,
-            text=format_minor_changes_digest(batch),
+            text=await _render_minor_text(batch),
             disable_web_page_preview=True,
         )
         self._active_minor_msg_id = msg.message_id
@@ -678,7 +704,7 @@ class DotaBotApp:
                     if (c.repo, c.sha) not in seen_minor:
                         self._minor_buffer.append(c)
                         seen_minor.add((c.repo, c.sha))
-            sent_commits += await self.flush_minor_buffer()
+            sent_commits += await self.flush_minor_buffer(session=session)
 
             for repo, sha in newest_sha_by_repo.items():
                 self.state.set_last_commit(repo, sha)
