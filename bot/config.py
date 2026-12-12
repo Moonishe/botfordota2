@@ -30,9 +30,17 @@ class Settings(BaseSettings):
 
     # Polling & GitHub
     poll_interval_seconds: int = Field(default=60, ge=15)
-    minor_digest_interval_seconds: int = Field(default=600, ge=30)
-    minor_digest_max_commits: int = Field(default=8, ge=1)
-    major_merge_window_seconds: int = Field(default=600, ge=60)
+    # Minor events are quietly collected and flushed as ONE calm digest at most every 2 hours
+    minor_digest_interval_seconds: int = Field(default=7200, ge=30)
+    minor_digest_max_commits: int = Field(default=20, ge=1)
+    # Major updates arriving within this window live-edit the same post instead of spamming new ones
+    major_merge_window_seconds: int = Field(default=1800, ge=60)
+    # Quiet-window coalescer: wait for N seconds of silence after the last incoming event
+    # (GitHub + DataVPK + DataVPKchanges) before asking the LLM Editorial Brain, capped by max wait
+    event_coalesce_quiet_seconds: int = Field(default=180, ge=30)
+    event_coalesce_max_wait_seconds: int = Field(default=600, ge=60)
+    # Public Telegram datamine channels scraped via https://t.me/s/<channel>
+    telegram_channels: str = Field(default="DataVPK,DataVPKchanges")
     github_token: str = Field(default="")
     github_repos: str = Field(default="muk-as/DOTA2_CLIENT,muk-as/DOTA2_WEB")
     major_change_files_threshold: int = Field(default=20, ge=1)
@@ -81,6 +89,20 @@ class Settings(BaseSettings):
     @property
     def repo_list(self) -> list[str]:
         return [r.strip() for r in self.github_repos.split(",") if r.strip()]
+
+    @property
+    def channel_list(self) -> list[str]:
+        result: list[str] = []
+        for raw in self.telegram_channels.split(","):
+            name = raw.strip().lstrip("@")
+            for prefix in ("https://t.me/s/", "https://t.me/", "t.me/s/", "t.me/"):
+                if name.lower().startswith(prefix):
+                    name = name[len(prefix):]
+                    break
+            name = name.strip("/")
+            if name and name not in result:
+                result.append(name)
+        return result
 
     @property
     def admin_ids(self) -> set[int]:

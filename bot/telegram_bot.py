@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import time
+from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -17,9 +18,10 @@ from aiohttp import web
 from bot.config import Settings
 from bot.monitors.dota_monitor import DotaMonitor, DotaNewsItem, DotaPatch
 from bot.monitors.github_monitor import GitHubMonitor, RepoChange
+from bot.monitors.telegram_channel_monitor import ChannelPost, TelegramChannelMonitor
 from bot.services.dota_assets import DotaAssets
 from bot.services.html_renderer import HtmlRenderer, classify_patch_kind
-from bot.services.llm_translator import LLMTranslator
+from bot.services.llm_translator import EditorialDecision, LLMTranslator, build_editorial_fallback_ru
 from bot.services.telegraph_publisher import TelegraphPublisher
 from bot.state import StateStore
 
@@ -96,79 +98,197 @@ def _first_line(text: str, fallback: str = "Обновление") -> str:
     return lines[0] if lines else fallback
 
 
-def format_repo_change(change: RepoChange) -> str:
-    badge = "🚨 <b>КРУПНОЕ ИЗМЕНЕНИЕ В КЛИЕНТЕ</b>" if change.is_major else "📦 <b>ОБНОВЛЕНИЕ КЛИЕНТА / ВЕБА</b>"
-    msg_escaped = html.escape(_first_line(change.message)[:240])
-    diff_line = f"\n📝 <b>Что изменилось:</b> <code>{html.escape(change.diff_summary[:300])}</code>" if change.diff_summary else ""
-    reason_line = f"\n⚠️ <b>Причина:</b> {html.escape(change.major_reason[:120])}" if change.major_reason else ""
-
-    header = (
-        f"{badge}\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{html.escape(change.category_tag)} · <b>{html.escape(change.repo.upper())}</b>\n"
-        f"<blockquote>{msg_escaped}</blockquote>"
-        f"{diff_line}\n"
-        f"📁 Файлов: <b>{change.files_changed}</b> · "
-        f"🔗 <a href=\"{html.escape(change.html_url)}\">Изменения ({change.short_sha})</a>"
-        f"{reason_line}"
-    )
-
-    files_lines: list[str] = []
-    if change.file_names:
-        for fname in change.file_names[:8]:
-            candidate = f"• <code>{html.escape(fname[:160])}</code>"
-            projected_len = len(header) + len("\n\n<blockquote expandable><b>Файлы:</b>\n</blockquote>") + sum(len(x) + 1 for x in files_lines) + len(candidate) + 40
-            if projected_len > 3950:
-                break
-            files_lines.append(candidate)
-
-    files_preview = ""
-    if files_lines:
-        extra = f"\n… и ещё {max(0, change.files_changed - len(files_lines))}" if change.files_changed > len(files_lines) else ""
-        files_preview = "\n\n<blockquote expandable><b>Затронутые файлы:</b>\n" + "\n".join(files_lines) + extra + "</blockquote>"
-
-    result = header + files_preview
-    if len(result) > 4096:
-        return header
-    return result
+EDITORIAL_ACTIONS = ("ignore", "minor_digest", "major_update")
+_TG_LIMIT = 4096
+_EVENT_TEXT_LIMIT = 3500
+_ACTIVE_EVENTS_LIMIT = 40
 
 
-def format_minor_changes_digest(changes: list[RepoChange], llm_summary: str = "") -> str:
-    """Group multiple minor GitHub commits into one compact, readable Telegram post."""
-    links = " · ".join(
-        f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.short_sha)}</a>' for c in changes[:8]
-    )
-    if llm_summary.strip():
-        header = f"📦 <b>МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2 ({len(changes)})</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-        footer = f"\n\n🔗 {links}"
-        raw_sum = llm_summary.strip()[: max(200, 3800 - len(header) - len(footer))]
-        escaped = html.escape(raw_sum)
-        while len(header) + len(escaped) + len(footer) + 30 > 4096 and len(raw_sum) > 100:
-            raw_sum = raw_sum[: int(len(raw_sum) * 0.85)]
-            escaped = html.escape(raw_sum)
-        return f"{header}<blockquote>{escaped}</blockquote>{footer}"
+def _is_http_url(url: str) -> bool:
+    return str(url or "").strip().lower().startswith(("http://", "https://"))
 
-    lines: list[str] = []
-    used = 0
-    for ch in changes[:15]:
-        first_line = _first_line(ch.message)[:80]
-        summary = ch.diff_summary or first_line
-        entry = (
-            f"• <b>{html.escape(ch.category_tag)}</b> — {html.escape(summary[:140])} "
-            f"(<a href=\"{html.escape(ch.html_url)}\">{ch.short_sha}</a>)"
-        )
-        if used + len(entry) + 1 > 3600:
+
+def repo_change_to_event(change: RepoChange, now: float | None = None) -> dict[str, Any]:
+    """Convert a GitHub RepoChange into a unified editorial event dict."""
+    ts = float(now if now is not None else time.time())
+    to_dict = getattr(change, "to_event_dict", None)
+    if callable(to_dict):
+        ev = dict(to_dict())
+        ev["text"] = str(ev.get("text", ""))[:_EVENT_TEXT_LIMIT]
+    else:
+        parts = [p for p in (change.message, change.diff_summary, change.diff_snippet) if p]
+        ev = {
+            "source": f"github:{change.repo}",
+            "id": str(change.sha),
+            "title": _first_line(change.message, fallback=change.short_sha)[:120],
+            "text": "\n".join(parts)[:_EVENT_TEXT_LIMIT],
+            "url": change.html_url,
+            "files_changed": int(change.files_changed or 0),
+            "is_major_hint": bool(change.is_major),
+            "hint_reason": str(change.major_reason or ""),
+            "published_at": str(change.committed_at or ""),
+        }
+    ev["ts"] = ts
+    ev["file_names"] = [str(f) for f in (change.file_names or [])[:15]]
+    ev["label"] = f"{change.repo.rsplit('/', 1)[-1]} {change.short_sha}"
+    return ev
+
+
+def channel_post_to_event(post: ChannelPost, now: float | None = None) -> dict[str, Any]:
+    """Convert a scraped t.me/DataVPK(changes) ChannelPost into a unified editorial event dict."""
+    ts = float(now if now is not None else time.time())
+    channel = str(getattr(post, "channel", "") or "telegram")
+    post_id = str(getattr(post, "post_id", "") or "")
+    to_dict = getattr(post, "to_event_dict", None)
+    if callable(to_dict):
+        ev = dict(to_dict())
+        ev["text"] = str(ev.get("text", ""))[:_EVENT_TEXT_LIMIT]
+    else:
+        text = str(getattr(post, "text", "") or "").strip()
+        url = str(getattr(post, "url", "") or "") or f"https://t.me/{channel}/{post_id}"
+        ev = {
+            "source": f"telegram:{channel}",
+            "id": post_id,
+            "title": _first_line(text, fallback=f"@{channel}/{post_id}")[:120],
+            "text": text[:_EVENT_TEXT_LIMIT],
+            "url": url,
+            "files_changed": 0,
+            "is_major_hint": bool(getattr(post, "is_major_hint", False)),
+            "hint_reason": str(getattr(post, "hint_reason", "") or ""),
+            "published_at": str(getattr(post, "published_at", "") or ""),
+        }
+    ev["ts"] = ts
+    ev["label"] = f"{channel} #{post_id}"
+    return ev
+
+
+def _event_key(event: dict[str, Any]) -> tuple[str, str]:
+    return str(event.get("source", "")), str(event.get("id", ""))
+
+
+def _compact_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Shrink an event for persistence inside an active live-editable post."""
+    keep = ("source", "id", "title", "url", "files_changed", "is_major_hint", "hint_reason", "ts", "published_at", "label")
+    compact = {k: event.get(k) for k in keep if k in event}
+    compact["text"] = str(event.get("text", ""))[:1200]
+    if event.get("file_names"):
+        compact["file_names"] = [str(f)[:160] for f in list(event["file_names"])[:15]]
+    return compact
+
+
+def _event_label(event: dict[str, Any]) -> str:
+    label = str(event.get("label") or "").strip()
+    if label:
+        return label
+    source = str(event.get("source", ""))
+    ev_id = str(event.get("id", ""))
+    if source.startswith("github:"):
+        return f"{source.split('/')[-1]} {ev_id[:7]}"
+    if source.startswith("telegram:"):
+        return f"{source.split(':', 1)[1]} #{ev_id}"
+    return source or ev_id or "источник"
+
+
+def _clean_bullet(raw: Any) -> str:
+    text = " ".join(str(raw or "").split())
+    return text.lstrip("•-*–— ").strip()
+
+
+def _merge_bullets(old: list[str], new: list[str], limit: int = 8) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for b in [*new, *old]:
+        cb = _clean_bullet(b)
+        if cb and cb.lower() not in seen:
+            seen.add(cb.lower())
+            merged.append(cb)
+    return merged[:limit]
+
+
+def _fallback_bullets(events: list[dict[str, Any]], limit: int = 6) -> list[str]:
+    bullets: list[str] = []
+    for ev in events:
+        b = _clean_bullet(ev.get("hint_reason") or ev.get("title") or "")
+        if b and b not in bullets:
+            bullets.append(b)
+        if len(bullets) >= limit:
             break
-        lines.append(entry)
-        used += len(entry) + 1
-    if len(changes) > len(lines):
-        lines.append(f"… и ещё {len(changes) - len(lines)} обновлений")
-    body = "\n".join(lines)
-    return (
-        f"📦 <b>МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2 ({len(changes)})</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<blockquote>{body}</blockquote>"
-    )
+    return bullets or ["Обновление Dota 2"]
+
+
+def _source_counts_line(events: list[dict[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for ev in events:
+        source = str(ev.get("source", ""))
+        name = "GitHub" if source.startswith("github:") else source.split(":", 1)[-1] or "?"
+        counts[name] = counts.get(name, 0) + 1
+    return " · ".join(f"{html.escape(k)} ×{v}" for k, v in counts.items())
+
+
+def format_editorial_post_html(
+    headline: str,
+    bullets: list[str],
+    events: list[dict[str, Any]],
+    kind: str = "major",
+    max_len: int = _TG_LIMIT,
+) -> str:
+    """Render ONE editorial post (major update or calm minor digest) as Telegram HTML guaranteed <= max_len."""
+    is_major = kind == "major"
+    default_head = "КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2" if is_major else "МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2"
+    emoji = "🚨" if is_major else "📦"
+    head_text = html.escape((_clean_bullet(headline) or default_head)[:140].upper())
+    header = f"{emoji} <b>{head_text}</b>\n━━━━━━━━━━━━━━━━━━━━"
+
+    links: list[str] = []
+    seen_urls: set[str] = set()
+    for ev in reversed(events):
+        url = str(ev.get("url", "")).strip()
+        if not _is_http_url(url) or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        links.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(_event_label(ev)[:60])}</a>')
+        if len(links) >= 10:
+            break
+    links.reverse()
+    counts = _source_counts_line(events)
+
+    def _sources_block(link_items: list[str]) -> str:
+        lines: list[str] = []
+        if link_items:
+            lines.append("🔗 <b>Источники:</b> " + " · ".join(link_items))
+        if counts:
+            lines.append(f"🧩 <i>{counts}</i>")
+        return ("\n\n" + "\n".join(lines)) if lines else ""
+
+    sources = _sources_block(links)
+    while links and len(header) + len(sources) > max_len // 2:
+        links.pop(0)
+        sources = _sources_block(links)
+
+    wrap_open, wrap_close = ("\n", "") if is_major else ("\n<blockquote expandable>", "</blockquote>")
+    budget = max_len - len(header) - len(sources) - len(wrap_open) - len(wrap_close) - 1
+    bullet_lines: list[str] = []
+    used = 0
+    for raw in bullets or _fallback_bullets(events):
+        cb = _clean_bullet(raw)
+        if not cb:
+            continue
+        line = _format_bullet(cb[:400])
+        if used + len(line) + 1 > budget:
+            break
+        bullet_lines.append(line)
+        used += len(line) + 1
+    if not bullet_lines:
+        # Pathological case: guarantee something readable that still fits
+        bullet_lines = [html.escape(_clean_bullet((bullets or ["Обновление"])[0])[: max(20, budget // 2)])]
+
+    body = wrap_open + "\n".join(bullet_lines) + wrap_close
+    text = header + body + sources
+    if len(text) > max_len:
+        text = header + body
+    if len(text) > max_len:
+        text = header
+    return text
 
 
 class DotaBotApp:
@@ -183,6 +303,7 @@ class DotaBotApp:
             github_token=settings.github_token,
             major_files_threshold=settings.major_change_files_threshold,
         )
+        self.channel_monitor = TelegramChannelMonitor(channels=settings.channel_list, state=self.state)
         self.dota_monitor = DotaMonitor(state=self.state)
         self.assets = DotaAssets()
         self.translator = LLMTranslator(settings)
@@ -200,15 +321,6 @@ class DotaBotApp:
         self._http_session: aiohttp.ClientSession | None = None
         self._poll_lock = asyncio.Lock()
         self._file_lock = asyncio.Lock()
-        self._minor_buffer: list[RepoChange] = []
-        self._minor_window_start: float = 0.0
-        self._active_minor_msg_id: int | None = None
-        self._active_minor_changes: list[RepoChange] = []
-        self._active_minor_started_at: float = 0.0
-
-        self._active_major_msg_id: int | None = None
-        self._active_major_changes: list[RepoChange] = []
-        self._active_major_started_at: float = 0.0
         self._translate_sem = asyncio.Semaphore(2)
         self._cooldowns: dict[tuple[int, str], float] = {}
 
@@ -243,6 +355,7 @@ class DotaBotApp:
         self.router.message.register(self.cmd_start, Command("start", "help"))
         self.router.message.register(self.cmd_status, Command("status"))
         self.router.message.register(self.cmd_check_now, Command("check_now"))
+        self.router.message.register(self.cmd_brain_flush, Command("brain_flush"))
         self.router.message.register(self.cmd_patch, Command("patch", "latest_patch"))
         self.router.message.register(self.cmd_news, Command("news", "latest_news"))
         self.router.callback_query.register(self.on_feedback, F.data.startswith("fb:"))
@@ -287,43 +400,31 @@ class DotaBotApp:
             except Exception:
                 pass
 
-    async def _pin_safe(self, chat_id: str | int, message_id: int) -> None:
+    async def _pin_safe(self, chat_id: str | int, message_id: int) -> bool:
         if not self.settings.auto_pin_enabled:
-            return
+            return False
         try:
             await self.bot.pin_chat_message(
                 chat_id=chat_id,
                 message_id=message_id,
                 disable_notification=False,
             )
+            return True
         except Exception as exc:
             logger.warning("Could not pin message %s in %s: %s", message_id, chat_id, exc)
+            return False
 
-    async def _build_major_summary_text(self, session: aiohttp.ClientSession, changes: list[RepoChange]) -> str:
-        """Build 4096-safe HTML summary text for a batch of major changes."""
-        summary = ""
+    async def _send_group_message_safe(self, text: str) -> Message:
+        """Send an HTML message to the target group, retrying once on Telegram flood control."""
         try:
-            summary = await self.translator.summarize_client_updates_ru(session, changes)
-        except Exception as exc:
-            logger.warning("summarize_client_updates_ru failed: %s", exc)
-        if not summary:
-            lines = [
-                f"• <b>{html.escape(c.category_tag)}</b>: {html.escape(c.major_reason or c.diff_summary or _first_line(c.message)[:100])}"
-                for c in changes[:8]
-            ]
-            summary = "\n".join(lines)
-
-        links = " · ".join(
-            f'<a href="{html.escape(c.html_url, quote=True)}">{html.escape(c.repo)} {c.short_sha}</a>' for c in changes[-6:]
-        )
-        header_line = f"🚨 <b>КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2</b> (коммитов: {len(changes)})\n━━━━━━━━━━━━━━━━━━━━\n"
-        links_line = f"\n\n🔗 {links}"
-        raw_sum = summary[: max(200, 3800 - len(header_line) - len(links_line))]
-        escaped_sum = html.escape(raw_sum)
-        while len(header_line) + len(escaped_sum) + len(links_line) + 30 > 4096 and len(raw_sum) > 100:
-            raw_sum = raw_sum[: int(len(raw_sum) * 0.85)]
-            escaped_sum = html.escape(raw_sum)
-        return f"{header_line}<blockquote>{escaped_sum}</blockquote>{links_line}"
+            return await self.bot.send_message(
+                chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
+            )
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+            return await self.bot.send_message(
+                chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
+            )
 
     async def _edit_group_message_safe(self, message_id: int, text: str) -> bool:
         """Edit a group message handling 'message is not modified' and RetryAfter."""
@@ -352,107 +453,274 @@ class DotaBotApp:
                 return False
         return False
 
-    async def _send_major_summary(self, session: aiohttp.ClientSession, changes: list[RepoChange]) -> None:
-        """Send or live-edit ONE pinned post merging consecutive major updates within major_merge_window_seconds."""
-        now = time.monotonic()
-        within_window = (
-            self._active_major_msg_id is not None
-            and (now - self._active_major_started_at) < self.settings.major_merge_window_seconds
-        )
-        merged_changes = list(changes)
-        if within_window and self._active_major_msg_id is not None:
-            seen = {(c.repo, c.sha) for c in self._active_major_changes}
-            added = [c for c in changes if (c.repo, c.sha) not in seen]
-            if not added:
-                return
-            merged_changes = [*self._active_major_changes, *added]
-            text = await self._build_major_summary_text(session, merged_changes)
-            if await self._edit_group_message_safe(self._active_major_msg_id, text):
-                self._active_major_changes = merged_changes
-                return
-            self._active_major_msg_id = None
+    # --- Unified event pipeline: sources -> quiet-window coalescer -> LLM editorial brain -> posting ---
 
-        text = await self._build_major_summary_text(session, merged_changes)
-        msg = await self.bot.send_message(
-            chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
-        )
-        self._active_major_msg_id = msg.message_id
-        self._active_major_changes = merged_changes
-        self._active_major_started_at = now
-        await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
+    async def _ack_channel_post(self, channel: str, post_id: int) -> None:
+        ack = getattr(self.channel_monitor, "ack_channel_post", None)
+        if callable(ack):
+            res = ack(channel, post_id)
+            if asyncio.iscoroutine(res):
+                await res
+        else:
+            self.state.set_last_channel_post(channel, post_id)
 
-    async def flush_minor_buffer(
+    async def _ingest_sources(self, session: aiohttp.ClientSession) -> dict[str, int]:
+        """Poll GitHub + Telegram datamine channels, persist unified events, THEN advance cursors."""
+        changes: list[RepoChange] = []
+        posts: list[ChannelPost] = []
+        try:
+            changes = await self.github_monitor.poll(session)
+        except Exception as exc:
+            logger.warning("GitHub poll failed: %s", exc)
+        try:
+            posts = await self.channel_monitor.poll(session)
+        except Exception as exc:
+            logger.warning("Telegram channel poll failed: %s", exc)
+
+        now = time.time()
+        events = [repo_change_to_event(c, now) for c in changes]
+        events.extend(channel_post_to_event(p, now) for p in posts)
+        queued = self.state.add_pending_events(events) if events else 0  # persisted to state.json first
+
+        # Cursors advance only after the events are safely persisted in the pending queue
+        newest_sha_by_repo: dict[str, str] = {}
+        for ch in changes:  # oldest -> newest
+            newest_sha_by_repo[ch.repo] = ch.sha
+        for repo, sha in newest_sha_by_repo.items():
+            self.state.set_last_commit(repo, sha)
+        newest_post_by_channel: dict[str, int] = {}
+        for p in posts:
+            ch_name, pid = str(p.channel), int(p.post_id)
+            if pid > newest_post_by_channel.get(ch_name, -1):
+                newest_post_by_channel[ch_name] = pid
+        for ch_name, pid in newest_post_by_channel.items():
+            await self._ack_channel_post(ch_name, pid)
+
+        if queued:
+            logger.info("Queued %d new events (%d commits, %d channel posts)", queued, len(changes), len(posts))
+        return {"commits": len(changes), "channel_posts": len(posts), "queued": queued}
+
+    def _recent_posts_for_brain(self, exclude_topic: str = "") -> list[dict[str, str]]:
+        return [
+            {
+                "topic_key": str(p.get("topic_key", "")),
+                "headline": str(p.get("headline", "")),
+                "summary": str(p.get("summary", "")),
+            }
+            for p in self.state.get_recent_editorial_posts()
+            if not (exclude_topic and p.get("topic_key") == exclude_topic)
+        ]
+
+    async def _ask_brain(
         self,
-        session: aiohttp.ClientSession | None = None,
-        force: bool = False,
+        session: aiohttp.ClientSession,
+        events: list[dict[str, Any]],
+        recent_posts: list[dict[str, str]],
+    ) -> EditorialDecision | None:
+        """Ask the LLM editorial brain; fall back to the strict deterministic editor; None = retry later."""
+        decision: Any = None
+        try:
+            decision = await self.translator.evaluate_and_compose_updates_ru(session, events, recent_posts)
+        except Exception as exc:
+            logger.warning("Editorial brain failed, using deterministic fallback: %s", exc)
+            try:
+                decision = build_editorial_fallback_ru(events, recent_posts)
+            except Exception as fb_exc:
+                logger.error("Editorial fallback failed too, keeping events queued: %s", fb_exc)
+                return None
+        if decision is None:
+            return None
+        if getattr(decision, "action", None) not in EDITORIAL_ACTIONS:
+            logger.warning("Unknown editorial action %r; treating as minor_digest", getattr(decision, "action", None))
+            return EditorialDecision(
+                action="minor_digest",
+                should_pin=False,
+                headline=str(getattr(decision, "headline", "") or ""),
+                bullets=list(getattr(decision, "bullets", None) or []),
+                topic_key=str(getattr(decision, "topic_key", "") or ""),
+                reason=str(getattr(decision, "reason", "") or ""),
+                route_used=str(getattr(decision, "route_used", "") or ""),
+            )
+        return decision
+
+    def _coalesce_ready(self, pending: list[dict[str, Any]], now: float) -> bool:
+        stamps = [float(e.get("ts") or 0.0) for e in pending]
+        if not stamps:
+            return False
+        quiet_for = now - max(stamps)
+        waiting_for = now - min(stamps)
+        return (
+            quiet_for >= self.settings.event_coalesce_quiet_seconds
+            or waiting_for >= self.settings.event_coalesce_max_wait_seconds
+        )
+
+    def _minor_flush_due(self, minors: list[dict[str, Any]], now: float) -> bool:
+        since = self.state.get_pending_minor_since() or now
+        return (
+            len(minors) >= self.settings.minor_digest_max_commits
+            or (now - since) >= self.settings.minor_digest_interval_seconds
+        )
+
+    def _record_editorial_post(self, topic_key: str, headline: str, bullets: list[str], now: float) -> None:
+        summary = "; ".join(_clean_bullet(b) for b in bullets if _clean_bullet(b))
+        self.state.add_recent_editorial_post(topic_key or headline[:60], headline, summary, now)
+
+    async def _publish_major(
+        self,
+        session: aiohttp.ClientSession,
+        decision: EditorialDecision,
+        events: list[dict[str, Any]],
     ) -> int:
-        """Wait up to 10m to merge minor commits; live-edit active digest with LLM summary if more arrive."""
-        now = time.monotonic()
+        """Send ONE rich post (or live-edit the active one within the major window). Pins ONLY if should_pin."""
+        now = time.time()
+        chat_id = self.settings.telegram_chat_id
+        headline = decision.headline or ""
+        bullets = [b for b in (decision.bullets or []) if _clean_bullet(b)]
+        topic_key = decision.topic_key or ""
+        should_pin = bool(decision.should_pin)
 
-        async def _render_minor_text(items: list[RepoChange]) -> str:
-            llm_sum = ""
-            if session is not None:
-                try:
-                    llm_sum = await self.translator.summarize_client_updates_ru(session, items)
-                except Exception as exc:
-                    logger.warning("Minor LLM summary failed: %s", exc)
-            return format_minor_changes_digest(items, llm_summary=llm_sum)
-
-        # If we already sent a digest in the current 10-min window and new minor commits arrived, live-edit it!
-        if (
-            self._minor_buffer
-            and self._active_minor_msg_id is not None
-            and (now - self._active_minor_started_at) < self.settings.minor_digest_interval_seconds
-        ):
-            seen = {(c.repo, c.sha) for c in self._active_minor_changes}
-            added = [c for c in self._minor_buffer if (c.repo, c.sha) not in seen]
-            if not added:
-                self._minor_buffer.clear()
-                self._minor_window_start = 0.0
+        active = self.state.get_active_post("major")
+        if active and (now - float(active.get("started_at", 0.0))) < self.settings.major_merge_window_seconds:
+            known = {_event_key(e) for e in active.get("events", [])}
+            new_events = [e for e in events if _event_key(e) not in known]
+            if not new_events:
                 return 0
-            merged_minor = [*self._active_minor_changes, *added]
-            if await self._edit_group_message_safe(
-                self._active_minor_msg_id,
-                await _render_minor_text(merged_minor),
-            ):
-                self._active_minor_changes = merged_minor
-                self._minor_buffer.clear()
-                self._minor_window_start = 0.0
-                return len(added)
-            self._active_minor_msg_id = None
+            merged_events = [*active.get("events", []), *new_events]
+            active_topic = str(active.get("topic_key", ""))
+            merged = await self._ask_brain(session, merged_events, self._recent_posts_for_brain(exclude_topic=active_topic))
+            if merged is not None and merged.action == "major_update" and merged.bullets:
+                m_headline = merged.headline or headline or str(active.get("headline", ""))
+                m_bullets = [b for b in merged.bullets if _clean_bullet(b)]
+                should_pin = should_pin or bool(merged.should_pin)
+            else:
+                m_headline = headline or str(active.get("headline", ""))
+                m_bullets = _merge_bullets(list(active.get("bullets", [])), bullets)
+            text = format_editorial_post_html(m_headline, m_bullets, merged_events, kind="major")
+            if await self._edit_group_message_safe(int(active["message_id"]), text):
+                pinned = bool(active.get("pinned"))
+                if should_pin and not pinned:
+                    pinned = await self._pin_safe(chat_id, int(active["message_id"]))
+                self.state.set_active_post(
+                    "major",
+                    {
+                        **active,
+                        "headline": m_headline,
+                        "bullets": m_bullets,
+                        "events": [_compact_event(e) for e in merged_events[-_ACTIVE_EVENTS_LIMIT:]],
+                        "pinned": pinned,
+                        "updated_at": now,
+                    },
+                )
+                self._record_editorial_post(active_topic or topic_key, m_headline, m_bullets, now)
+                return 1
+            logger.info("Live-edit of major post %s failed; sending a new post", active.get("message_id"))
 
-        buf = self._minor_buffer
-        if not buf:
-            return 0
-        if self._minor_window_start == 0.0:
-            self._minor_window_start = now
-
-        due = (now - self._minor_window_start) >= self.settings.minor_digest_interval_seconds
-        if not (force or due or len(buf) >= self.settings.minor_digest_max_commits):
-            return 0
-
-        batch = list(buf)
-        msg = await self.bot.send_message(
-            chat_id=self.settings.telegram_chat_id,
-            text=await _render_minor_text(batch),
-            disable_web_page_preview=True,
+        text = format_editorial_post_html(headline, bullets, events, kind="major")
+        msg = await self._send_group_message_safe(text)
+        pinned = await self._pin_safe(chat_id, msg.message_id) if should_pin else False
+        self.state.set_active_post(
+            "major",
+            {
+                "message_id": msg.message_id,
+                "started_at": now,
+                "updated_at": now,
+                "topic_key": topic_key,
+                "headline": headline,
+                "bullets": bullets,
+                "events": [_compact_event(e) for e in events[-_ACTIVE_EVENTS_LIMIT:]],
+                "pinned": pinned,
+            },
         )
-        self._active_minor_msg_id = msg.message_id
-        self._active_minor_changes = list(batch)
-        self._active_minor_started_at = now
-        self._minor_buffer.clear()
-        self._minor_window_start = 0.0
-        return len(batch)
+        self._record_editorial_post(topic_key, headline, bullets or _fallback_bullets(events), now)
+        return 1
 
-    async def handle_repo_change(self, change: RepoChange) -> None:
-        text = format_repo_change(change)
-        msg = await self.bot.send_message(
-            chat_id=self.settings.telegram_chat_id,
-            text=text,
-            disable_web_page_preview=True,
+    async def _flush_minor_digest(self, session: aiohttp.ClientSession, minors: list[dict[str, Any]]) -> int:
+        """Synthesize ONE calm, never-pinned digest from buffered minor events (or live-edit the active one)."""
+        now = time.time()
+        active = self.state.get_active_post("minor")
+        within = bool(
+            active and (now - float(active.get("started_at", 0.0))) < self.settings.minor_digest_interval_seconds
         )
-        if change.is_major:
-            await self._pin_safe(self.settings.telegram_chat_id, msg.message_id)
+        events_for_brain = minors
+        active_topic = ""
+        if within and active:
+            known = {_event_key(e) for e in active.get("events", [])}
+            new_events = [e for e in minors if _event_key(e) not in known]
+            if not new_events:
+                self.state.clear_pending_minor_events(minors)
+                return 0
+            events_for_brain = [*active.get("events", []), *new_events]
+            active_topic = str(active.get("topic_key", ""))
+
+        decision = await self._ask_brain(session, events_for_brain, self._recent_posts_for_brain(exclude_topic=active_topic))
+        if decision is None:
+            return 0
+        if decision.action == "ignore":
+            logger.info("Editorial brain dropped %d minor events quietly: %s", len(minors), decision.reason)
+            self.state.clear_pending_minor_events(minors)
+            return 0
+
+        headline = decision.headline or "МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2"
+        bullets = [b for b in (decision.bullets or []) if _clean_bullet(b)] or _fallback_bullets(events_for_brain)
+        topic_key = active_topic or decision.topic_key or ""
+        text = format_editorial_post_html(headline, bullets, events_for_brain, kind="minor")
+
+        if within and active and await self._edit_group_message_safe(int(active["message_id"]), text):
+            self.state.set_active_post(
+                "minor",
+                {
+                    **active,
+                    "headline": headline,
+                    "bullets": bullets,
+                    "events": [_compact_event(e) for e in events_for_brain[-_ACTIVE_EVENTS_LIMIT:]],
+                    "updated_at": now,
+                },
+            )
+        else:
+            msg = await self._send_group_message_safe(text)  # minor digests are NEVER pinned
+            self.state.set_active_post(
+                "minor",
+                {
+                    "message_id": msg.message_id,
+                    "started_at": now,
+                    "updated_at": now,
+                    "topic_key": topic_key,
+                    "headline": headline,
+                    "bullets": bullets,
+                    "events": [_compact_event(e) for e in events_for_brain[-_ACTIVE_EVENTS_LIMIT:]],
+                    "pinned": False,
+                },
+            )
+        self._record_editorial_post(topic_key, headline, bullets, now)
+        self.state.clear_pending_minor_events(minors)
+        return 1
+
+    async def _process_event_pipeline(self, session: aiohttp.ClientSession, force: bool = False) -> dict[str, int]:
+        """Run the coalescer + editorial brain over persisted queues. Caller must hold _poll_lock."""
+        stats = {"evaluated": 0, "ignored": 0, "minor_buffered": 0, "editorial_posts": 0}
+        now = time.time()
+        pending = self.state.get_pending_events()
+        if pending and (force or self._coalesce_ready(pending, now)):
+            stats["evaluated"] = len(pending)
+            decision = await self._ask_brain(session, pending, self._recent_posts_for_brain())
+            if decision is None:
+                pass  # keep queued; retry on next cycle
+            elif decision.action == "ignore":
+                logger.info("Editorial brain ignored %d events: %s", len(pending), decision.reason)
+                self.state.clear_pending_events(pending)
+                stats["ignored"] = len(pending)
+            elif decision.action == "minor_digest":
+                self.state.add_pending_minor_events(pending, now=now)
+                self.state.clear_pending_events(pending)
+                stats["minor_buffered"] = len(pending)
+            else:
+                stats["editorial_posts"] += await self._publish_major(session, decision, pending)
+                self.state.clear_pending_events(pending)
+
+        minors = self.state.get_pending_minor_events()
+        if minors and (force or self._minor_flush_due(minors, time.time())):
+            stats["editorial_posts"] += await self._flush_minor_digest(session, minors)
+        return stats
 
     async def _edit_status_safe(self, msg: Message, text: str) -> None:
         try:
@@ -720,30 +988,13 @@ class DotaBotApp:
 
     async def run_poll_cycle(self, session: aiohttp.ClientSession) -> dict[str, int]:
         async with self._poll_lock:
-            changes = await self.github_monitor.poll(session)
-            sent_commits = 0
-            # Keep chronological newest SHA per repo (changes is oldest -> newest)
-            newest_sha_by_repo: dict[str, str] = {}
-            for ch in changes:
-                newest_sha_by_repo[ch.repo] = ch.sha
-
-            major_changes = [c for c in changes if c.is_major]
-            minor_changes = [c for c in changes if not c.is_major]
-
-            if major_changes:
-                await self._send_major_summary(session, major_changes)
-                sent_commits += len(major_changes)
-
-            if minor_changes:
-                seen_minor = {(c.repo, c.sha) for c in self._minor_buffer}
-                for c in minor_changes:
-                    if (c.repo, c.sha) not in seen_minor:
-                        self._minor_buffer.append(c)
-                        seen_minor.add((c.repo, c.sha))
-            sent_commits += await self.flush_minor_buffer(session=session)
-
-            for repo, sha in newest_sha_by_repo.items():
-                self.state.set_last_commit(repo, sha)
+            ingest = await self._ingest_sources(session)
+            pipeline = {"evaluated": 0, "ignored": 0, "minor_buffered": 0, "editorial_posts": 0}
+            try:
+                pipeline = await self._process_event_pipeline(session)
+            except Exception as exc:
+                # Events stay persisted in state.json and are retried next cycle; patches/news still run
+                logger.exception("Editorial pipeline failed (events kept queued): %s", exc)
 
             patches = await self.dota_monitor.poll_patches(session)
             sent_patches = 0
@@ -760,7 +1011,14 @@ class DotaBotApp:
                     self.state.mark_news_seen(n.gid)
                 sent_news = len(news)
 
-            return {"commits": sent_commits, "patches": sent_patches, "news": sent_news}
+            return {
+                "commits": ingest["commits"],
+                "channel_posts": ingest["channel_posts"],
+                "queued": ingest["queued"],
+                "editorial_posts": pipeline["editorial_posts"],
+                "patches": sent_patches,
+                "news": sent_news,
+            }
 
     async def monitor_loop(self, session: aiohttp.ClientSession) -> None:
         logger.info("Starting monitor loop (interval=%ds)...", self.settings.poll_interval_seconds)
@@ -779,12 +1037,15 @@ class DotaBotApp:
         await message.answer(
             "<b>Dota 2 Patch &amp; Client Monitor Bot</b>\n\n"
             "Что я умею:\n"
-            "• Отслеживаю все коммиты в <code>muk-as/DOTA2_CLIENT</code> и <code>muk-as/DOTA2_WEB</code>\n"
-            "• Автоматически закрепляю патчи и КРУПНЫЕ изменения в группе\n"
+            "• Отслеживаю коммиты в <code>muk-as/DOTA2_CLIENT</code> и <code>muk-as/DOTA2_WEB</code>, "
+            "а также датамайн-каналы <code>t.me/DataVPK</code> и <code>t.me/DataVPKchanges</code>\n"
+            "• LLM-редактор объединяет все источники в ОДИН осмысленный пост: шум игнорируется, "
+            "мелочи собираются в спокойный дайджест, закрепляются только по-настоящему крупные события\n"
             "• Перевожу патчи и новости Dota 2 на русский через LLM и собираю HTML-страницу в стиле dota2.com\n\n"
             "Команды:\n"
-            "/status — статус мониторинга\n"
+            "/status — статус мониторинга и очередей\n"
             "/check_now — проверить обновления прямо сейчас\n"
+            "/brain_flush — (админ) немедленно отдать очередь событий LLM-редактору\n"
             "/patch [версия] — перевести и сгенерировать HTML для патча (например <code>/patch 7.42a</code>)\n"
             "/news [число] — перевести и опубликовать последние новости с сайта Dota 2 (например <code>/news 2</code>)"
         )
@@ -802,6 +1063,10 @@ class DotaBotApp:
             llm_status = f"{len(routes)} маршр. ({top_routes}...)"
         else:
             llm_status = "нет ключей"
+        now = time.time()
+        pending = self.state.get_pending_events()
+        minors = self.state.get_pending_minor_events()
+        minor_since = self.state.get_pending_minor_since()
         lines = [
             "<b>Статус бота</b>",
             f"• Целевой чат: <code>{html.escape(self.settings.telegram_chat_id)}</code>",
@@ -810,9 +1075,66 @@ class DotaBotApp:
             f"• Последний известный патч: <b>{html.escape(str(latest_patch))}</b>",
             "• Последние коммиты:",
         ]
-        for repo, sha in commits.items():
-            lines.append(f"  - <code>{html.escape(repo)}</code>: <code>{sha[:7]}</code>")
+        for repo, sha in list(commits.items())[:10]:
+            lines.append(f"  - <code>{html.escape(str(repo))}</code>: <code>{html.escape(str(sha)[:7])}</code>")
+        lines.append("• Telegram-каналы (последний пост):")
+        for channel in self.settings.channel_list[:10]:
+            cursor = self.state.get_last_channel_post(channel)
+            lines.append(
+                f"  - <code>{html.escape(channel)}</code>: <code>{'#' + str(cursor) if cursor is not None else 'не задан'}</code>"
+            )
+        lines.append(
+            f"• Очередь LLM-редактора: <b>{len(pending)}</b> событий "
+            f"(тишина {self.settings.event_coalesce_quiet_seconds}с / макс. {self.settings.event_coalesce_max_wait_seconds}с)"
+        )
+        minor_age = f", копится {int((now - minor_since) // 60)} мин." if minors and minor_since else ""
+        lines.append(
+            f"• Мелкие для дайджеста: <b>{len(minors)}</b>/{self.settings.minor_digest_max_commits}"
+            f" (раз в {self.settings.minor_digest_interval_seconds // 60} мин.{minor_age})"
+        )
+        active_major = self.state.get_active_post("major")
+        if active_major:
+            left = self.settings.major_merge_window_seconds - (now - float(active_major.get("started_at", 0.0)))
+            if left > 0:
+                lines.append(f"• Активный крупный пост (live-edit): ещё <b>{int(left // 60)}</b> мин.")
+        recent = self.state.get_recent_editorial_posts()
+        if recent:
+            lines.append(f"• Последний редакционный пост: <i>{html.escape(str(recent[-1].get('headline', ''))[:120])}</i>")
+        # Bounded: <=10 repos, <=10 channels, short escaped fields -> always far below 4096 chars
         await message.answer("\n".join(lines))
+
+    def _can_run_admin_command(self, message: Message) -> bool:
+        if self.settings.admin_ids:
+            return self._is_admin(message)
+        return self._is_authorized(message)
+
+    async def cmd_brain_flush(self, message: Message) -> None:
+        if not self._can_run_admin_command(message):
+            await message.answer("⛔ Команда доступна только администраторам.")
+            return
+        assert self._http_session is not None
+        pending_n = len(self.state.get_pending_events())
+        minor_n = len(self.state.get_pending_minor_events())
+        if not pending_n and not minor_n:
+            await message.answer("🧠 Очереди пусты — LLM-редактору нечего оценивать.")
+            return
+        if self._poll_lock.locked():
+            await message.answer("Проверка уже выполняется, подождите...")
+            return
+        await message.answer(
+            f"🧠 Отдаю LLM-редактору: событий — <b>{pending_n}</b>, мелких в дайджесте — <b>{minor_n}</b>..."
+        )
+        try:
+            async with self._poll_lock:
+                stats = await self._process_event_pipeline(self._http_session, force=True)
+            await message.answer(
+                f"✅ Готово: опубликовано/обновлено постов — <b>{stats['editorial_posts']}</b>, "
+                f"проигнорировано — <b>{stats['ignored']}</b>, "
+                f"отправлено в дайджест — <b>{stats['minor_buffered']}</b>."
+            )
+        except Exception as exc:
+            logger.exception("Failed /brain_flush command: %s", exc)
+            await message.answer("❌ Ошибка LLM-редактора, события остались в очереди.")
 
     async def cmd_check_now(self, message: Message) -> None:
         if not self._is_authorized(message):
@@ -827,6 +1149,9 @@ class DotaBotApp:
             stats = await self.run_poll_cycle(self._http_session)
             await message.answer(
                 f"Готово: коммитов — <b>{stats['commits']}</b>, "
+                f"постов DataVPK — <b>{stats['channel_posts']}</b>, "
+                f"в очереди редактора — <b>{len(self.state.get_pending_events())}</b>, "
+                f"редакционных постов — <b>{stats['editorial_posts']}</b>, "
                 f"патчей — <b>{stats['patches']}</b>, "
                 f"новостей — <b>{stats['news']}</b>."
             )
