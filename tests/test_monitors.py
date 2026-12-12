@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from bot.monitors.github_monitor import (
+    GitHubMonitor,
     RepoChange,
     _is_ignored_commit,
     classify_commit,
@@ -12,6 +13,7 @@ from bot.monitors.github_monitor import (
 from bot.monitors.telegram_channel_monitor import (
     ChannelPost,
     TelegramChannelMonitor,
+    classify_channel_post,
     parse_telegram_channel_html,
 )
 from bot.state import StateStore
@@ -515,7 +517,7 @@ def test_parse_telegram_channel_html_real_structure() -> None:
     assert p197.is_major_hint is True
 
     ev = p197.to_event_dict()
-    assert ev["source"] == "telegram:DataVPK"
+    assert ev["source"] == "telegram:datavpk"
     assert ev["id"] == "197"
     assert ev["url"] == "https://t.me/DataVPK/197"
     assert ev["files_changed"] == 0
@@ -603,4 +605,135 @@ async def test_telegram_channel_monitor_seed_poll_and_manual_ack(tmp_path: Path)
     monitor2.ack_channel_post("DataVPK", 199)
     monitor2.ack_channel_post("DataVPK", 195)
     assert monitor2.get_last_channel_post("DataVPK") == 199
+    assert monitor2.get_last_channel_post("datavpk") == 199
     assert await monitor2.poll(session) == []
+
+
+def test_classify_channel_post_requires_explicit_major_keyword_not_length() -> None:
+    # Long routine post (>= 240 chars) without any explicit major keyword must NOT be major
+    long_routine = (
+        "Небольшие технические изменения в файлах локализации и косметических предметах клиента. "
+        "Обновлены строки интерфейса, исправлены мелкие опечатки в описаниях наборов и турнирных билетов. "
+        "Также Valve подправила порядок отображения нескольких иконок в меню профиля и арсенала, "
+        "никаких изменений баланса или новых механик в этом обновлении не найдено."
+    )
+    assert len(long_routine) >= 240
+    is_major, reason = classify_channel_post("DataVPK", long_routine)
+    assert is_major is False
+    assert reason == ""
+
+    # Explicit major keywords DO trigger major hint
+    for sample in (
+        "В файлах игры найден новый герой Bex с несколькими заготовками анимаций и моделей!",
+        "Вышел новый акт ивента с новой картой и наградами для всех игроков Dota 2!",
+        "Обнаружена новая Arcana на популярного героя с альтернативными стилями в клиенте!",
+        "Вышел крупный геймплейный патч с переработкой экономики и талантов большинства героев!",
+    ):
+        flag, hint = classify_channel_post("DataVPK", sample)
+        assert flag is True, sample
+        assert hint
+
+
+def test_channel_case_insensitive_normalization_and_html_external_links(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    # Simulate legacy mixed-case state key
+    store.data["last_channel_posts"]["DataVPK"] = 100
+    store.save()
+
+    monitor = TelegramChannelMonitor(["DataVPK", "datavpk", "@DATAVPK"], store)
+    assert monitor.channels == ["DataVPK"]
+    assert monitor.get_last_channel_post("datavpk") == 100
+    assert monitor.get_last_channel_post("DataVPK") == 100
+
+    monitor.ack_channel_post("datavpk", 105)
+    assert monitor.get_last_channel_post("DataVPK") == 105
+    assert list(store.data["last_channel_posts"].keys()) == ["datavpk"]
+
+    p_upper = ChannelPost("DataVPK", 10, "https://t.me/DataVPK/10", "Test", "")
+    p_lower = ChannelPost("datavpk", 10, "https://t.me/datavpk/10", "Test", "")
+    assert p_upper.to_event_dict()["source"] == p_lower.to_event_dict()["source"] == "telegram:datavpk"
+
+    html_with_links = """
+    <div class="tgme_widget_message" data-post="DataVPK/201">
+      <div class="tgme_widget_message_text js-message_text">
+        Вышел <a href="https://www.dota2.com/patches/7.40b">балансный патч 7.40b</a>!<br/>
+        Прямая ссылка: <a href="https://www.dota2.com/newsentry/12345">https://www.dota2.com/newsentry/12345</a><br/>
+        Канал: <a href="https://t.me/DataVPK">@DataVPK</a>
+      </div>
+      <time datetime="2026-12-12T10:00:00+00:00"></time>
+    </div>
+    """
+    posts, _ = parse_telegram_channel_html(html_with_links, "DataVPK")
+    assert len(posts) == 1
+    text = posts[0].text
+    assert "балансный патч 7.40b (https://www.dota2.com/patches/7.40b)" in text
+    assert text.count("https://www.dota2.com/newsentry/12345") == 1
+    assert "https://t.me/DataVPK" not in text
+
+
+class _FakeJsonResponse:
+    def __init__(self, status: int, data=None, headers: dict[str, str] | None = None) -> None:
+        self.status = status
+        self._data = data
+        self.headers = headers or {}
+
+    async def json(self):
+        return self._data
+
+    def raise_for_status(self) -> None:
+        if self.status >= 400:
+            raise RuntimeError(f"HTTP {self.status}")
+
+    async def __aenter__(self) -> "_FakeJsonResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_github_monitor_pending_etag_preserved_across_pages_and_no_new_commits(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    repo = "muk-as/DOTA2_WEB"
+    store.set_last_commit(repo, "sha_last")
+    monitor = GitHubMonitor([repo], store)
+
+    # 1. No new commits -> pending_etag is saved so next poll gets 304 Not Modified
+    seen_etags: list[str] = []
+
+    def fake_get_no_new(url: str, headers: dict[str, str], **kwargs):
+        seen_etags.append(headers.get("If-None-Match", ""))
+        if headers.get("If-None-Match") == '"etag-idle"':
+            return _FakeJsonResponse(304)
+        return _FakeJsonResponse(200, [{"sha": "sha_last"}], {"ETag": '"etag-idle"'})
+
+    session = MagicMock()
+    session.get.side_effect = fake_get_no_new
+
+    assert await monitor._poll_repo(session, repo) == []
+    assert monitor._etags[repo] == '"etag-idle"'
+    assert await monitor._poll_repo(session, repo) == []
+    assert seen_etags == ["", '"etag-idle"']
+
+    # 2. Multi-page poll where page 2 has no ETag and all commits are ignored -> page 1 ETag is NOT overwritten with None
+    monitor._etags.clear()
+    page1_commits = [{"sha": f"sha_p1_{i}"} for i in range(30)]
+    page2_commits = [{"sha": "sha_p2_0"}, {"sha": "sha_last"}]
+
+    def fake_get_multipage(url: str, headers: dict[str, str], **kwargs):
+        if "page=1" in url:
+            return _FakeJsonResponse(200, page1_commits, {"ETag": '"etag-page1"'})
+        if "page=2" in url:
+            return _FakeJsonResponse(200, page2_commits, {})
+        # All commit details are ignored _HISTORY_ commits -> results stays empty
+        return _FakeJsonResponse(
+            200,
+            {
+                "commit": {"message": "dota2_news | 1 file", "committer": {"date": ""}},
+                "files": [{"filename": "dota2_news/_HISTORY_by_date.txt", "status": "modified"}],
+            },
+        )
+
+    session.get.side_effect = fake_get_multipage
+    assert await monitor._poll_repo(session, repo) == []
+    assert monitor._etags[repo] == '"etag-page1"'

@@ -34,10 +34,12 @@ _CHANNEL_WATERMARK_RE = re.compile(
 
 _MAJOR_CHANNEL_MARKERS = (
     "балансный патч",
+    "геймплейный патч",
     "новый патч",
     "новый герой",
     "новая способность",
     "новый акт",
+    "новый ивент",
     "новая аркана",
     "аркана",
     "компендиум",
@@ -47,9 +49,27 @@ _MAJOR_CHANNEL_MARKERS = (
     "глобальный патч",
     "new hero",
     "new ability",
+    "new act",
+    "new event",
     "balance patch",
+    "gameplay patch",
     "arcana",
 )
+
+
+def _normalize_channel_name(channel: str) -> str:
+    return str(channel or "").strip().lstrip("@").strip("/").lower()
+
+
+def _is_external_http_url(href: str) -> bool:
+    low = href.strip().lower()
+    if not low.startswith(("http://", "https://")):
+        return False
+    rest = low.split("://", 1)[1]
+    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if host in ("t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog"):
+        return False
+    return bool(host)
 
 
 @dataclass
@@ -65,9 +85,10 @@ class ChannelPost:
     def to_event_dict(self) -> dict[str, Any]:
         """Convert post into the unified event dictionary consumed by the LLM Editorial Brain."""
         first_line = next((ln.strip() for ln in self.text.splitlines() if ln.strip()), "")
+        norm_channel = _normalize_channel_name(self.channel)
         title = first_line[:120] if first_line else f"@{self.channel}/{self.post_id}"
         return {
-            "source": f"telegram:{self.channel}",
+            "source": f"telegram:{norm_channel}",
             "id": str(self.post_id),
             "title": title,
             "text": self.text,
@@ -102,10 +123,7 @@ def classify_channel_post(channel: str, text: str) -> tuple[bool, str]:
     body_lower = body.lower()
     for marker in _MAJOR_CHANNEL_MARKERS:
         if marker in body_lower:
-            return True, f"Крупный пост @{channel}"
-
-    if len(body) >= 240:
-        return True, f"Подробный разбор @{channel}"
+            return True, f"Крупный пост @{channel} ({marker})"
 
     return False, ""
 
@@ -128,6 +146,7 @@ class _TelegramWebChannelParser(HTMLParser):
 
         self._in_text: bool = False
         self._text_div_depth: int = 0
+        self._link_stack: list[tuple[str, int]] = []
 
         self._in_reply: bool = False
         self._reply_depth: int = 0
@@ -151,6 +170,7 @@ class _TelegramWebChannelParser(HTMLParser):
                 self._text_parts = []
                 self._in_text = False
                 self._text_div_depth = 0
+                self._link_stack = []
                 self._in_reply = False
                 self._reply_depth = 0
                 if post_id is not None and (self.max_post_id is None or post_id > self.max_post_id):
@@ -177,6 +197,10 @@ class _TelegramWebChannelParser(HTMLParser):
                 self._text_div_depth += 1
             elif tag == "br":
                 self._text_parts.append("\n")
+            elif tag == "a":
+                href = attr_map.get("href", "").strip()
+                ext_href = href if _is_external_http_url(href) else ""
+                self._link_stack.append((ext_href, len(self._text_parts)))
             elif tag in ("blockquote", "p", "li"):
                 if self._text_parts and not self._text_parts[-1].endswith("\n"):
                     self._text_parts.append("\n")
@@ -219,7 +243,17 @@ class _TelegramWebChannelParser(HTMLParser):
             return
 
         if self._in_text:
-            if tag in ("blockquote", "p", "li"):
+            if tag == "a":
+                if self._link_stack:
+                    href, start_idx = self._link_stack.pop()
+                    if href:
+                        anchor_text = "".join(self._text_parts[start_idx:]).strip()
+                        if href.rstrip("/").lower() not in anchor_text.lower():
+                            if anchor_text:
+                                self._text_parts.append(f" ({href})")
+                            else:
+                                self._text_parts.append(f" {href} ")
+            elif tag in ("blockquote", "p", "li"):
                 if self._text_parts and not self._text_parts[-1].endswith("\n"):
                     self._text_parts.append("\n")
             elif tag == "div":
@@ -227,6 +261,7 @@ class _TelegramWebChannelParser(HTMLParser):
                 if self._text_div_depth <= 0:
                     self._in_text = False
                     self._text_div_depth = 0
+                    self._link_stack = []
 
         if tag == "div":
             self._message_div_depth -= 1
@@ -261,6 +296,7 @@ class _TelegramWebChannelParser(HTMLParser):
         self._text_parts = []
         self._in_text = False
         self._text_div_depth = 0
+        self._link_stack = []
         self._in_reply = False
         self._reply_depth = 0
 
@@ -309,28 +345,54 @@ class TelegramChannelMonitor:
         state: StateStore,
         request_timeout: float = 20.0,
     ) -> None:
-        self.channels = [ch.strip().lstrip("@") for ch in channels if ch.strip()]
+        self.channels: list[str] = []
+        seen_lower: set[str] = set()
+        for ch in channels:
+            clean = ch.strip().lstrip("@").strip("/")
+            norm = clean.lower()
+            if clean and norm not in seen_lower:
+                seen_lower.add(norm)
+                self.channels.append(clean)
         self.state = state
         self.request_timeout = request_timeout
 
     def get_last_channel_post(self, channel: str) -> int | None:
-        """Read last acknowledged post_id for a channel from StateStore."""
+        """Read last acknowledged post_id for a channel from StateStore (case-insensitive)."""
+        norm = _normalize_channel_name(channel)
+        if not norm:
+            return None
         if hasattr(self.state, "get_last_channel_post"):
-            val = self.state.get_last_channel_post(channel)
+            val = self.state.get_last_channel_post(norm)
             return int(val) if val is not None else None
-        raw = self.state.data.get("last_channel_posts", {}).get(channel)
-        return int(raw) if raw is not None else None
+        posts = self.state.data.get("last_channel_posts", {})
+        best: int | None = None
+        for key, raw in posts.items():
+            if _normalize_channel_name(key) != norm:
+                continue
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if best is None or val > best:
+                best = val
+        return best
 
     def ack_channel_post(self, channel: str, post_id: int) -> None:
         """Monotonically advance the channel cursor once the caller has persisted/processed the post."""
+        norm = _normalize_channel_name(channel)
+        if not norm:
+            return
         pid = int(post_id)
-        current = self.get_last_channel_post(channel)
+        current = self.get_last_channel_post(norm)
         if current is not None and pid <= current:
             return
         if hasattr(self.state, "set_last_channel_post"):
-            self.state.set_last_channel_post(channel, pid)
+            self.state.set_last_channel_post(norm, pid)
             return
-        self.state.data.setdefault("last_channel_posts", {})[channel] = pid
+        posts = self.state.data.setdefault("last_channel_posts", {})
+        for key in [k for k in posts if _normalize_channel_name(k) == norm and k != norm]:
+            posts.pop(key, None)
+        posts[norm] = pid
         self.state.save()
 
     async def poll(self, session: aiohttp.ClientSession) -> list[ChannelPost]:

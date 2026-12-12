@@ -88,6 +88,7 @@ def test_config_anti_spam_defaults_and_channels(tmp_path) -> None:
         output_dir=tmp_path / "output",
     )
     assert s.channel_list == ["DataVPK", "DataVPKchanges"]
+    assert s.major_change_files_threshold == 50
     assert s.event_coalesce_quiet_seconds == 180
     assert s.event_coalesce_max_wait_seconds == 600
     assert s.minor_digest_interval_seconds == 7200
@@ -98,7 +99,7 @@ def test_config_anti_spam_defaults_and_channels(tmp_path) -> None:
         _env_file=None,  # type: ignore[call-arg]
         telegram_bot_token="123456:ABCdefGHIjklMNOpqrsTUVwxyz",
         telegram_chat_id="-1001",
-        telegram_channels="@DataVPK, https://t.me/s/DataVPKchanges/, DataVPK",
+        telegram_channels="@DataVPK, datavpk, https://t.me/s/DataVPKchanges/, DATAVPKCHANGES, DataVPK",
     )
     assert custom.channel_list == ["DataVPK", "DataVPKchanges"]
 
@@ -226,6 +227,7 @@ async def test_minor_digest_buffers_without_spam_and_flushes_on_interval(tmp_pat
     await app.run_poll_cycle(None)  # type: ignore[arg-type]
     assert app.bot.send_message.await_count == 1
     assert app.bot.pin_chat_message.await_count == 0
+    assert app.bot.send_message.await_args.kwargs["disable_notification"] is True
     assert app.state.get_pending_minor_events() == []
     sent_text = app.bot.send_message.await_args.kwargs["text"]
     assert "ДАЙДЖЕСТ МЕЛКИХ ОБНОВЛЕНИЙ DOTA 2" in sent_text
@@ -330,8 +332,9 @@ async def test_major_update_merges_github_and_datavpk_pins_only_when_should_pin_
     await app.run_poll_cycle(None)  # type: ignore[arg-type]
     assert app.translator.evaluate_and_compose_updates_ru.await_count == 1
     passed_events = app.translator.evaluate_and_compose_updates_ru.await_args.args[1]
-    assert {e["source"] for e in passed_events} == {"github:muk-as/DOTA2_WEB", "telegram:DataVPK"}
+    assert {e["source"] for e in passed_events} == {"github:muk-as/DOTA2_WEB", "telegram:datavpk"}
     assert app.bot.send_message.await_count == 1
+    assert app.bot.send_message.await_args.kwargs["disable_notification"] is False
     assert app.bot.pin_chat_message.await_count == 0  # should_pin was False!
     sent_text = app.bot.send_message.await_args.kwargs["text"]
     assert "https://github.com/muk-as/DOTA2_WEB/commit/aaa1111" in sent_text
@@ -463,3 +466,173 @@ async def test_admin_brain_flush_and_status_command(tmp_path, monkeypatch) -> No
     assert app.bot.send_message.await_count == 1
     assert app.bot.pin_chat_message.await_count == 1
     assert app.state.get_pending_events() == []
+
+
+@pytest.mark.asyncio
+async def test_publish_major_sends_separate_post_for_different_topic_within_window(tmp_path, monkeypatch) -> None:
+    clock = [60_000.0]
+    monkeypatch.setattr("bot.telegram_bot.time.time", lambda: clock[0])
+
+    app = _make_app(tmp_path, major_merge_window_seconds=1800)
+    ev1 = {
+        "source": "github:muk-as/DOTA2_WEB",
+        "id": "sha1",
+        "title": "New hero Bex",
+        "text": "bex.json added",
+        "url": "https://github.com/muk-as/DOTA2_WEB/commit/sha1",
+        "ts": clock[0],
+    }
+    d1 = EditorialDecision(
+        action="major_update",
+        should_pin=True,
+        headline="НОВЫЙ ГЕРОЙ BEX",
+        bullets=["В файлах найден новый герой Bex"],
+        topic_key="hero_bex",
+    )
+    await app._publish_major(None, d1, [ev1])  # type: ignore[arg-type]
+    assert app.bot.send_message.await_count == 1
+    assert app.bot.edit_message_text.await_count == 0
+
+    # 5 minutes later (< 30m), a genuinely DIFFERENT major topic arrives -> separate post!
+    clock[0] += 300.0
+    ev2 = {
+        "source": "telegram:datavpk",
+        "id": "901",
+        "title": "New Act 2 Cosmic Chaos",
+        "text": "Act 2 files found",
+        "url": "https://t.me/DataVPK/901",
+        "ts": clock[0],
+    }
+    d2 = EditorialDecision(
+        action="major_update",
+        should_pin=True,
+        headline="НОВЫЙ АКТ 2: COSMIC CHAOS",
+        bullets=["В клиенте обнаружены файлы второго акта"],
+        topic_key="act_2_cosmic_chaos",
+    )
+    await app._publish_major(None, d2, [ev2])  # type: ignore[arg-type]
+    assert app.bot.send_message.await_count == 2
+    assert app.bot.edit_message_text.await_count == 0
+    assert app.state.get_active_post("major")["topic_key"] == "act_2_cosmic_chaos"
+
+    # 2 minutes later, generic topic_key ("major_update") DOES live-edit the active post
+    clock[0] += 120.0
+    ev3 = {
+        "source": "telegram:datavpk",
+        "id": "902",
+        "title": "More Act 2 details",
+        "text": "Extra details",
+        "url": "https://t.me/DataVPK/902",
+        "ts": clock[0],
+    }
+    app.translator.evaluate_and_compose_updates_ru = AsyncMock(  # type: ignore[method-assign]
+        return_value=EditorialDecision(
+            action="major_update",
+            should_pin=False,
+            headline="НОВЫЙ АКТ 2: ПОДРОБНОСТИ",
+            bullets=["Обнаружены файлы второго акта и дополнительные награды"],
+            topic_key="act_2_cosmic_chaos",
+        )
+    )
+    d3 = EditorialDecision(
+        action="major_update",
+        should_pin=False,
+        headline="ДОПОЛНЕНИЕ К ОБНОВЛЕНИЮ",
+        bullets=["Дополнительные детали"],
+        topic_key="major_update",
+    )
+    await app._publish_major(None, d3, [ev3])  # type: ignore[arg-type]
+    assert app.bot.send_message.await_count == 2
+    assert app.bot.edit_message_text.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_process_and_send_patch_pins_only_once_and_records_editorial_post(tmp_path) -> None:
+    from bot.monitors.dota_monitor import DotaPatch
+
+    app = _make_app(tmp_path)
+    app.bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=999))  # type: ignore[method-assign]
+    app.assets.ensure_loaded = AsyncMock()  # type: ignore[method-assign]
+    app.translator.generate_patch_article_ru = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "headline": "ПАТЧ 7.42A — БАЛАНС",
+            "tldr": "Крупные правки героев и предметов",
+            "sections": [{"title": "📌 ОБЩЕЕ", "items": ["Золото изменено"]}],
+        }
+    )
+    patch_raw = {
+        "patch_number": "7.42a",
+        "patch_name": "7.42a",
+        "patch_timestamp": 1795507200,
+        "general_notes": [],
+        "items": [],
+        "neutral_items": [],
+        "heroes": [],
+    }
+    app.translator.translate_patch_data = AsyncMock(return_value=patch_raw)  # type: ignore[method-assign]
+    app.telegraph.publish_patch = AsyncMock(return_value=([], 0))  # type: ignore[method-assign]
+
+    patch = DotaPatch(
+        patch_number="7.42a",
+        patch_name="7.42a",
+        patch_timestamp=1795507200,
+        raw_data=patch_raw,
+    )
+    await app.process_and_send_patch(None, patch, target_chat_id="-1001", pin=True)  # type: ignore[arg-type]
+
+    # Pinned ONLY once — the final HTML document (id=999), NOT both article and document!
+    assert app.bot.pin_chat_message.await_count == 1
+    assert app.bot.pin_chat_message.await_args.kwargs["message_id"] == 999
+
+    recent = app.state.get_recent_editorial_posts()
+    assert len(recent) == 1
+    assert recent[0]["topic_key"] == "patch_7_42a"
+    assert "7.42A" in recent[0]["headline"]
+
+
+@pytest.mark.asyncio
+async def test_process_and_send_news_batch_records_editorial_post(tmp_path) -> None:
+    from bot.monitors.dota_monitor import DotaNewsItem
+
+    app = _make_app(tmp_path)
+    app.bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=888))  # type: ignore[method-assign]
+    app.translator.translate_news_event = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "title_ru": "Тёмный карнавал",
+            "subtitle_ru": "Новый ивент Dota 2",
+            "summary_ru": "Вышел новый кооперативный режим для четырёх игроков.",
+            "body_html_ru": "<p>Описание ивента</p>",
+        }
+    )
+    app.telegraph.publish_news = AsyncMock(return_value="")  # type: ignore[method-assign]
+
+    item = DotaNewsItem(
+        gid="689775303935921243",
+        title="Dark Carnival",
+        url="https://www.dota2.com/newsentry/689775303935921243",
+        author="Valve",
+        contents="Event details",
+        date=1795507200,
+        feedname="steam_community_announcements",
+    )
+    await app.process_and_send_news_batch(None, [item], target_chat_id="-1001", pin=True)  # type: ignore[arg-type]
+
+    recent = app.state.get_recent_editorial_posts()
+    assert len(recent) == 1
+    assert recent[0]["topic_key"] == "news_689775303935921243"
+    assert recent[0]["headline"] == "ТЁМНЫЙ КАРНАВАЛ"
+    assert "Dark Carnival" in recent[0]["summary"]
+
+    item2 = DotaNewsItem(
+        gid="689775303935921244",
+        title="Act 2",
+        url="https://www.dota2.com/newsentry/689775303935921244",
+        author="Valve",
+        contents="Act 2 details",
+        date=1795507300,
+        feedname="steam_community_announcements",
+    )
+    await app.process_and_send_news_batch(None, [item, item2], target_chat_id="-1001", pin=True)  # type: ignore[arg-type]
+    recent2 = app.state.get_recent_editorial_posts()
+    assert len(recent2) == 2
+    assert recent2[-1]["topic_key"].startswith("news_digest_")

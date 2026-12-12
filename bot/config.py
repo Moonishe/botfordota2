@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     telegram_channels: str = Field(default="DataVPK,DataVPKchanges")
     github_token: str = Field(default="")
     github_repos: str = Field(default="muk-as/DOTA2_CLIENT,muk-as/DOTA2_WEB")
-    major_change_files_threshold: int = Field(default=20, ge=1)
+    major_change_files_threshold: int = Field(default=50, ge=1)
 
     # LLM Multi-Provider & Descending Rerouting
     llm_provider_order: str = Field(default="gemini,openai,anthropic")
@@ -93,6 +93,7 @@ class Settings(BaseSettings):
     @property
     def channel_list(self) -> list[str]:
         result: list[str] = []
+        seen_lower: set[str] = set()
         for raw in self.telegram_channels.split(","):
             name = raw.strip().lstrip("@")
             for prefix in ("https://t.me/s/", "https://t.me/", "t.me/s/", "t.me/"):
@@ -100,7 +101,9 @@ class Settings(BaseSettings):
                     name = name[len(prefix):]
                     break
             name = name.strip("/")
-            if name and name not in result:
+            key = name.lower()
+            if name and key not in seen_lower:
+                seen_lower.add(key)
                 result.append(name)
         return result
 

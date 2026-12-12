@@ -439,6 +439,7 @@ async def test_editorial_llm_cannot_promote_pure_noise_to_major() -> None:
         d = await translator.evaluate_and_compose_updates_ru(None, _noise_events())  # type: ignore[arg-type]
     assert d.action == "minor_digest"
     assert d.should_pin is False
+    assert d.headline == "СВОДКА МЕЛКИХ ИЗМЕНЕНИЙ DOTA 2"
 
 
 @pytest.mark.asyncio
@@ -462,3 +463,92 @@ async def test_editorial_falls_back_when_llm_fails_or_unconfigured() -> None:
     assert d3.route_used == "fallback" and d3.action == "major_update"
 
     assert (await translator3.evaluate_and_compose_updates_ru(None, [])).action == "ignore"  # type: ignore[arg-type]
+
+
+def test_detect_major_topic_patch_before_hero_and_requires_new_hero_evidence() -> None:
+    from bot.services.llm_translator import _detect_major_topic
+
+    # Patch 7.40b mentioning npc_dota_hero_pudge must detect PATCH, never "НОВЫЙ ГЕРОЙ PUDGE"
+    patch_ev = _ev(
+        "github:muk-as/DOTA2_CLIENT",
+        "Patch 7.40b balance changes",
+        "[npc_heroes.txt] npc_dota_hero_pudge armor +1",
+        hint=True,
+        reason="Затронут игровой файл (npc_heroes)",
+    )
+    topic, headline = _detect_major_topic([patch_ev])
+    assert topic == "patch_7_40b"
+    assert headline == "DOTA 2: ПАТЧ 7.40B"
+
+    # Arbitrary npc_dota_hero_axe mention without new-hero hint_reason or status=added must NOT say "НОВЫЙ ГЕРОЙ"
+    balance_ev = _ev(
+        "github:muk-as/DOTA2_CLIENT",
+        "7040 | 1 file",
+        "[npc_heroes.txt] +npc_dota_hero_axe | +AttackDamageMin 30",
+        hint=True,
+        reason="Затронут игровой файл (npc_heroes)",
+    )
+    topic2, headline2 = _detect_major_topic([balance_ev])
+    assert not topic2.startswith("hero_")
+    assert "НОВЫЙ ГЕРОЙ" not in headline2
+    assert headline2 == "КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2"
+
+    # Explicit status="added" evidence DOES detect new hero
+    added_hero_ev = {
+        **_ev(
+            "github:muk-as/DOTA2_CLIENT",
+            "7041 | 1 file",
+            "[npc_heroes.txt] +npc_dota_hero_bex",
+            hint=True,
+            reason="Затронут игровой файл (npc_heroes)",
+        ),
+        "status": "added",
+    }
+    topic3, headline3 = _detect_major_topic([added_hero_ev])
+    assert topic3 == "hero_bex"
+    assert headline3 == "DOTA 2: НОВЫЙ ГЕРОЙ BEX"
+
+
+def test_editorial_prompt_prioritizes_major_hint_events_over_25_minor_commits() -> None:
+    major_ev = _ev(
+        "telegram:datavpk",
+        "НОВЫЙ АКТ 3 В ФАЙЛАХ ИГРЫ",
+        "Найдены файлы нового акта и карты ивента!",
+        hint=True,
+        reason="Крупный пост @DataVPK (новый акт)",
+    )
+    minor_events = [
+        _ev("github:muk-as/DOTA2_WEB", f"minor commit #{i}", f"Small tooltip change #{i}", files=1)
+        for i in range(30)
+    ]
+    prompt = LLMTranslator._build_editorial_prompt([major_ev, *minor_events], recent_posts=[], now=_NOW)
+    assert "НОВЫЙ АКТ 3 В ФАЙЛАХ ИГРЫ" in prompt
+    assert "СОБЫТИЯ (25):" in prompt
+    # Oldest minor commits (0..5) are dropped while major_ev is kept first
+    assert "minor commit #0" not in prompt
+    assert "minor commit #29" in prompt
+
+
+def test_fallback_ignores_bare_folder_prefix_buildid_ticks_but_keeps_real_hero_files() -> None:
+    steam_api_tick = _ev(
+        "github:muk-as/DOTA2_WEB",
+        "steam_api | 2 files",
+        '570 - Dota 2.json: 6301 → 6302\n[570 - Dota 2.json] -"buildid": "6301" | +"buildid": "6302"',
+        files=2,
+    )
+    d = build_editorial_fallback_ru([steam_api_tick], now=_NOW)
+    assert d.action == "ignore"
+    assert d.should_pin is False
+
+    # Bare folder prefix in title must NOT mark real filenames under dota2_heroes/ as noise
+    real_hero_edit = {
+        **_ev(
+            "github:muk-as/DOTA2_WEB",
+            "dota2_heroes | 1 file",
+            "bex.json (~4 изм.)\n[bex.json] +\"base_damage\": 55",
+            files=1,
+        ),
+        "file_names": ["dota2_heroes/global/bex.json"],
+    }
+    d2 = build_editorial_fallback_ru([real_hero_edit], now=_NOW)
+    assert d2.action == "minor_digest"

@@ -612,6 +612,7 @@ class GitHubMonitor:
         last_seen = self.state.get_last_commit(repo)
         new_commits: list[dict[str, Any]] = []
         found_last_seen = False
+        pending_etag: str | None = None
 
         for page in range(1, 4):
             etag = self._etags.get(repo, "") if page == 1 else ""
@@ -624,16 +625,16 @@ class GitHubMonitor:
                 return await self._poll_repo_atom(session, repo)
             if not isinstance(commits, list) or not commits:
                 break
-            if page == 1 and new_etag and last_seen is not None:
+            if page == 1 and new_etag:
                 # Tentative; cleared below if any commit detail fails
                 pending_etag = new_etag
-            else:
-                pending_etag = None
 
             if last_seen is None:
                 # First run: seed current head without flooding
                 latest_sha = commits[0]["sha"]
                 self.state.set_last_commit(repo, latest_sha)
+                if pending_etag:
+                    self._etags[repo] = pending_etag
                 logger.info("Seeded %s at %s", repo, latest_sha[:7])
                 return []
 
@@ -647,6 +648,8 @@ class GitHubMonitor:
                 break
 
         if not new_commits:
+            if pending_etag:
+                self._etags[repo] = pending_etag
             return []
 
         if not found_last_seen:

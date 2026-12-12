@@ -21,7 +21,7 @@ from bot.monitors.github_monitor import GitHubMonitor, RepoChange
 from bot.monitors.telegram_channel_monitor import ChannelPost, TelegramChannelMonitor
 from bot.services.dota_assets import DotaAssets
 from bot.services.html_renderer import HtmlRenderer, classify_patch_kind
-from bot.services.llm_translator import EditorialDecision, LLMTranslator, build_editorial_fallback_ru
+from bot.services.llm_translator import EditorialDecision, LLMTranslator, _slugify, build_editorial_fallback_ru
 from bot.services.telegraph_publisher import TelegraphPublisher
 from bot.state import StateStore
 
@@ -147,7 +147,7 @@ def channel_post_to_event(post: ChannelPost, now: float | None = None) -> dict[s
         text = str(getattr(post, "text", "") or "").strip()
         url = str(getattr(post, "url", "") or "") or f"https://t.me/{channel}/{post_id}"
         ev = {
-            "source": f"telegram:{channel}",
+            "source": f"telegram:{channel.strip().lstrip('@').strip('/').lower()}",
             "id": post_id,
             "title": _first_line(text, fallback=f"@{channel}/{post_id}")[:120],
             "text": text[:_EVENT_TEXT_LIMIT],
@@ -187,6 +187,23 @@ def _event_label(event: dict[str, Any]) -> str:
     if source.startswith("telegram:"):
         return f"{source.split(':', 1)[1]} #{ev_id}"
     return source or ev_id or "источник"
+
+
+def _is_generic_topic(topic: str) -> bool:
+    t = str(topic or "").strip().lower()
+    if not t:
+        return True
+    if t in {"major_update", "dota2_update", "dota_update", "update"}:
+        return True
+    return t.startswith(("major_update_", "dota2_update_"))
+
+
+def _topics_compatible(active_topic: str, new_topic: str) -> bool:
+    a = str(active_topic or "").strip().lower()
+    b = str(new_topic or "").strip().lower()
+    if _is_generic_topic(a) or _is_generic_topic(b):
+        return True
+    return a == b
 
 
 def _clean_bullet(raw: Any) -> str:
@@ -414,16 +431,26 @@ class DotaBotApp:
             logger.warning("Could not pin message %s in %s: %s", message_id, chat_id, exc)
             return False
 
-    async def _send_group_message_safe(self, text: str) -> Message:
+    async def _send_group_message_safe(
+        self,
+        text: str,
+        disable_notification: bool = False,
+    ) -> Message:
         """Send an HTML message to the target group, retrying once on Telegram flood control."""
         try:
             return await self.bot.send_message(
-                chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
+                chat_id=self.settings.telegram_chat_id,
+                text=text,
+                disable_web_page_preview=True,
+                disable_notification=disable_notification,
             )
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after + 1)
             return await self.bot.send_message(
-                chat_id=self.settings.telegram_chat_id, text=text, disable_web_page_preview=True
+                chat_id=self.settings.telegram_chat_id,
+                text=text,
+                disable_web_page_preview=True,
+                disable_notification=disable_notification,
             )
 
     async def _edit_group_message_safe(self, message_id: int, text: str) -> bool:
@@ -490,7 +517,8 @@ class DotaBotApp:
             self.state.set_last_commit(repo, sha)
         newest_post_by_channel: dict[str, int] = {}
         for p in posts:
-            ch_name, pid = str(p.channel), int(p.post_id)
+            ch_name = str(p.channel).strip().lstrip("@").strip("/").lower()
+            pid = int(p.post_id)
             if pid > newest_post_by_channel.get(ch_name, -1):
                 newest_post_by_channel[ch_name] = pid
         for ch_name, pid in newest_post_by_channel.items():
@@ -580,13 +608,17 @@ class DotaBotApp:
         should_pin = bool(decision.should_pin)
 
         active = self.state.get_active_post("major")
-        if active and (now - float(active.get("started_at", 0.0))) < self.settings.major_merge_window_seconds:
+        active_topic = str(active.get("topic_key", "")) if active else ""
+        if (
+            active
+            and (now - float(active.get("started_at", 0.0))) < self.settings.major_merge_window_seconds
+            and _topics_compatible(active_topic, topic_key)
+        ):
             known = {_event_key(e) for e in active.get("events", [])}
             new_events = [e for e in events if _event_key(e) not in known]
             if not new_events:
                 return 0
             merged_events = [*active.get("events", []), *new_events]
-            active_topic = str(active.get("topic_key", ""))
             merged = await self._ask_brain(session, merged_events, self._recent_posts_for_brain(exclude_topic=active_topic))
             if merged is not None and merged.action == "major_update" and merged.bullets:
                 m_headline = merged.headline or headline or str(active.get("headline", ""))
@@ -600,10 +632,16 @@ class DotaBotApp:
                 pinned = bool(active.get("pinned"))
                 if should_pin and not pinned:
                     pinned = await self._pin_safe(chat_id, int(active["message_id"]))
+                saved_topic = (
+                    topic_key
+                    if _is_generic_topic(active_topic) and not _is_generic_topic(topic_key)
+                    else (active_topic or topic_key)
+                )
                 self.state.set_active_post(
                     "major",
                     {
                         **active,
+                        "topic_key": saved_topic,
                         "headline": m_headline,
                         "bullets": m_bullets,
                         "events": [_compact_event(e) for e in merged_events[-_ACTIVE_EVENTS_LIMIT:]],
@@ -611,7 +649,7 @@ class DotaBotApp:
                         "updated_at": now,
                     },
                 )
-                self._record_editorial_post(active_topic or topic_key, m_headline, m_bullets, now)
+                self._record_editorial_post(saved_topic, m_headline, m_bullets, now)
                 return 1
             logger.info("Live-edit of major post %s failed; sending a new post", active.get("message_id"))
 
@@ -677,7 +715,10 @@ class DotaBotApp:
                 },
             )
         else:
-            msg = await self._send_group_message_safe(text)  # minor digests are NEVER pinned
+            msg = await self._send_group_message_safe(
+                text,
+                disable_notification=True,
+            )  # minor digests are NEVER pinned and always silent
             self.state.set_active_post(
                 "minor",
                 {
@@ -789,8 +830,6 @@ class DotaBotApp:
             text=article_text,
             reply_markup=self.build_feedback_keyboard(msg_key),
         )
-        if pin:
-            await self._pin_safe(target_chat_id, article_msg.message_id)
 
         # Stage 2: Full translation + standalone HTML page with live emoji progress
         emojis = ("⏳", "🤔", "🙏")
@@ -866,6 +905,18 @@ class DotaBotApp:
             )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
+        if str(target_chat_id) == str(self.settings.telegram_chat_id):
+            patch_topic = f"patch_{_slugify(patch.patch_number or patch.patch_name)}"
+            patch_headline = str(article.get("headline") or f"ПАТЧ {patch.patch_name}").strip().upper()
+            patch_bullets = [
+                b
+                for b in (
+                    str(article.get("tldr") or "").strip(),
+                    f"Официальный патч Dota 2 {patch.patch_name} (героев: {heroes_cnt}, предметов: {items_cnt})",
+                )
+                if b
+            ]
+            self._record_editorial_post(patch_topic, patch_headline, patch_bullets, time.time())
         await self._edit_status_safe(
             status_msg,
             f"✅ <b>ПАТЧ {p_name}:</b> статья и полная HTML-страница готовы!",
@@ -984,6 +1035,28 @@ class DotaBotApp:
             )
         if pin:
             await self._pin_safe(target_chat_id, msg.message_id)
+        if str(target_chat_id) == str(self.settings.telegram_chat_id):
+            if len(items) == 1:
+                news_topic = f"news_{_slugify(item.gid or item.title)}"
+                news_headline = str(tr.get("title_ru") or item.title).strip().upper()
+                news_bullets = [
+                    b
+                    for b in (
+                        str(tr.get("subtitle_ru") or "").strip(),
+                        str(tr.get("summary_ru") or "").strip(),
+                        item.title.strip(),
+                    )
+                    if b
+                ]
+                self._record_editorial_post(news_topic, news_headline, news_bullets, time.time())
+            else:
+                news_topic = f"news_{_slugify(digest_gid)}"
+                news_bullets = [
+                    f"{part['title_ru']}: {part['summary_ru'][:120]}"
+                    for part in translated_parts
+                    if part.get("title_ru") or part.get("summary_ru")
+                ]
+                self._record_editorial_post(news_topic, digest_title.upper(), news_bullets, time.time())
         return html_path
 
     async def run_poll_cycle(self, session: aiohttp.ClientSession) -> dict[str, int]:

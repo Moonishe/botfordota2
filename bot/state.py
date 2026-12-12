@@ -112,20 +112,40 @@ class StateStore:
 
     # --- Telegram datamine channels (DataVPK / DataVPKchanges) ---
 
+    @staticmethod
+    def _norm_channel(channel: str) -> str:
+        return str(channel or "").strip().lstrip("@").strip("/").lower()
+
     def get_last_channel_post(self, channel: str) -> int | None:
-        raw = self.data.get("last_channel_posts", {}).get(channel)
-        try:
-            return int(raw) if raw is not None else None
-        except (TypeError, ValueError):
+        norm = self._norm_channel(channel)
+        if not norm:
             return None
+        posts = self.data.get("last_channel_posts", {})
+        best: int | None = None
+        for key, raw in posts.items():
+            if self._norm_channel(key) != norm:
+                continue
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if best is None or val > best:
+                best = val
+        return best
 
     def set_last_channel_post(self, channel: str, post_id: int) -> None:
+        norm = self._norm_channel(channel)
+        if not norm:
+            return
         posts = self.data.setdefault("last_channel_posts", {})
-        current = self.get_last_channel_post(channel)
+        current = self.get_last_channel_post(norm)
         # Cursors only move forward so a stale/duplicate page never rewinds us into re-posting
         if current is not None and int(post_id) <= current:
             return
-        posts[channel] = int(post_id)
+        # Remove any legacy mixed-case variants so DataVPK and datavpk never duplicate
+        for key in [k for k in posts if self._norm_channel(k) == norm and k != norm]:
+            posts.pop(key, None)
+        posts[norm] = int(post_id)
         self.save()
 
     # --- Unified event queues ---

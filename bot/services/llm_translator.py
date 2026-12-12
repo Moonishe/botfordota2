@@ -293,6 +293,7 @@ _NOISE_SEGMENT_RE = re.compile(
     r"|\.(?:pdb|so|dll|dylib|exe|sym|signatures?|bin|dmp|map\.bin|rabin\.txt|radata\.txt)\b|_history_|\bsymbols?\b|\bsignatures?\b"
     r"|\b(?:570\s*-\s*dota\s*2|373310\s*-\s*dota\s*2\s*server)\b"
     r"|\btelemetry\b|\bstaging\b|\bsentry\b|\bcrash\s*report"
+    r"|^(?:steam_api|dota2_heroes|dota2_news|dota2_web|dota2_abilities|steam_app_info)/?$"
     r"|\b\d+\s*files?\b|\bfiles?\s*changed\b|файл\w*\s*[:—-]?\s*\d+|\d+\s*файл"
     r")",
     re.IGNORECASE,
@@ -379,6 +380,23 @@ def _clean_editorial_line(text: str, max_len: int = 200) -> str:
     return line
 
 
+def _has_new_hero_evidence(event: dict[str, Any]) -> bool:
+    """Return True only when an event carries explicit new-hero evidence (hint_reason or added status)."""
+    hint_reason = _event_str(event, "hint_reason")
+    if re.search(r"(?:нов\w*\s+геро\w*|new\s+hero)", hint_reason, re.IGNORECASE):
+        return True
+    if str(event.get("status", "")).strip().lower() == "added":
+        return True
+    files = event.get("files")
+    if isinstance(files, list):
+        for f in files:
+            if isinstance(f, dict) and str(f.get("status", "")).strip().lower() == "added":
+                fn = str(f.get("filename", "")).lower()
+                if "hero" in fn:
+                    return True
+    return False
+
+
 def _detect_major_topic(events: list[dict[str, Any]]) -> tuple[str, str]:
     """Return (topic_key, headline) for a deterministic major update."""
     blob = "\n".join(
@@ -386,14 +404,26 @@ def _detect_major_topic(events: list[dict[str, Any]]) -> tuple[str, str]:
                  + [str(f) for f in (e.get("file_names") or [])])
         for e in events
     )
-    hero = re.search(r"Нов\w*\s+геро\w*\s*:\s*([A-Za-z][A-Za-z0-9_' -]{1,30})", blob)
-    if not hero:
-        hero = re.search(r"npc_dota_hero_([a-z0-9_]+)", blob, re.IGNORECASE)
-    if not hero:
-        hero = re.search(r"(?:new\s+hero|новый\s+герой)\s+([A-Z][A-Za-z0-9_'-]{1,30})", blob, re.IGNORECASE)
-    if hero:
-        name = hero.group(1).split(",")[0].strip()
-        return f"hero_{_slugify(name)}", f"DOTA 2: НОВЫЙ ГЕРОЙ {name.replace('_', ' ')}".upper()
+    patch = re.search(r"\b(?:patch|патч)\s*(7\.\d{2}[a-z]?)\b", blob, re.IGNORECASE)
+    if patch:
+        return f"patch_{_slugify(patch.group(1))}", f"DOTA 2: ПАТЧ {patch.group(1)}".upper()
+
+    new_hero_events = [e for e in events if _has_new_hero_evidence(e)]
+    if new_hero_events:
+        hero_blob = "\n".join(
+            " ".join([_event_str(e, "hint_reason"), _event_str(e, "title"), _event_str(e, "text")]
+                     + [str(f) for f in (e.get("file_names") or [])])
+            for e in new_hero_events
+        )
+        hero = re.search(r"Нов\w*\s+геро\w*\s*:\s*([A-Za-z][A-Za-z0-9_' -]{1,30})", hero_blob)
+        if not hero:
+            hero = re.search(r"(?:new\s+hero|новый\s+герой)\s+([A-Z][A-Za-z0-9_'-]{1,30})", hero_blob, re.IGNORECASE)
+        if not hero:
+            hero = re.search(r"npc_dota_hero_([a-z0-9_]+)", hero_blob, re.IGNORECASE)
+        if hero:
+            name = hero.group(1).split(",")[0].strip()
+            return f"hero_{_slugify(name)}", f"DOTA 2: НОВЫЙ ГЕРОЙ {name.replace('_', ' ')}".upper()
+
     act = re.search(r"\bact[\s_]?(\d+|[ivx]+)\b", blob, re.IGNORECASE)
     if act:
         return f"act_{act.group(1).lower()}", f"DOTA 2: НОВЫЙ АКТ {act.group(1)}".upper()
@@ -402,9 +432,6 @@ def _detect_major_topic(events: list[dict[str, Any]]) -> tuple[str, str]:
         return f"ability_{_slugify(ability.group(1))}", f"DOTA 2: НОВАЯ СПОСОБНОСТЬ {ability.group(1)}".upper()
     if re.search(r"Новая новость|dota2_news|newsentry", blob, re.IGNORECASE):
         return "", "DOTA 2: НОВАЯ ОФИЦИАЛЬНАЯ НОВОСТЬ"
-    patch = re.search(r"\b(?:patch|патч)\s*(7\.\d{2}[a-z]?)\b", blob, re.IGNORECASE)
-    if patch:
-        return f"patch_{_slugify(patch.group(1))}", f"DOTA 2: ПАТЧ {patch.group(1)}".upper()
     return "", "КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2"
 
 
@@ -1049,9 +1076,16 @@ class LLMTranslator:
             + ("\n".join(recent_lines) if recent_lines else "- (пусто)")
         )
 
+        major_events = [ev for ev in events if bool(ev.get("is_major_hint"))]
+        other_events = [ev for ev in events if not bool(ev.get("is_major_hint"))]
+        selected_events = major_events[-25:]
+        remaining_slots = 25 - len(selected_events)
+        if remaining_slots > 0:
+            selected_events = selected_events + other_events[-remaining_slots:]
+
         blocks: list[str] = []
         budget = 14000
-        for i, ev in enumerate(events[-25:], 1):
+        for i, ev in enumerate(selected_events, 1):
             hint = bool(ev.get("is_major_hint"))
             hint_reason = _event_str(ev, "hint_reason")
             block = (
@@ -1111,6 +1145,7 @@ class LLMTranslator:
         if action == "major_update" and all(_is_noise_only_event(e) and not _is_strong_major_event(e) for e in events):
             action = "minor_digest"
             should_pin = False
+            headline = "СВОДКА МЕЛКИХ ИЗМЕНЕНИЙ DOTA 2"
             reason = (reason + " " if reason else "") + "[понижено: во входных данных только технический шум]"
 
         # Guard: a topic that was already published (and pinned) must not be re-pinned.
