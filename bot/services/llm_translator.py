@@ -1,12 +1,14 @@
 import asyncio
 from collections import deque
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import html
 from html.parser import HTMLParser
 import json
 import logging
 import re
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 import aiohttp
 
@@ -192,6 +194,340 @@ def build_client_updates_fallback_ru(changes: list[Any]) -> str:
     if not deduped:
         deduped = [f"Обновление файлов Dota 2 ({len(changes)} коммит(ов)) без явных игровых изменений"]
     return "\n".join(f"• {b}" for b in deduped)
+
+
+# ---------------------------------------------------------------------------
+# LLM Editorial Brain
+# ---------------------------------------------------------------------------
+
+EditorialAction = Literal["ignore", "minor_digest", "major_update"]
+EDITORIAL_ACTIONS: tuple[str, ...] = ("ignore", "minor_digest", "major_update")
+
+
+@dataclass
+class EditorialDecision:
+    """What the bot should do with a batch of fresh events (GitHub commits + DataVPK posts)."""
+
+    action: EditorialAction
+    should_pin: bool
+    headline: str  # Russian CAPS title, "" when action == "ignore"
+    bullets: list[str] = field(default_factory=list)  # 2-6 Russian bullets, [] when action == "ignore"
+    topic_key: str = ""  # short ascii slug, e.g. "hero_bex", "act_2_cosmic_chaos", "minor_fixes_dec12"
+    reason: str = ""  # why the brain chose this action
+    route_used: str = ""  # "provider/model" of the LLM route, or "fallback"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+SYSTEM_PROMPT_EDITORIAL_BRAIN = (
+    "Ты — строгий шеф-редактор топового русскоязычного Telegram-канала про Dota 2. "
+    "Твоя репутация держится на том, что канал НЕ спамит: подписчики получают уведомление и закреп "
+    "только тогда, когда произошло что-то действительно важное для игроков.\n\n"
+    "НА ВХОД ты получаешь:\n"
+    "• пачку свежих событий из разных источников: git-коммиты датамайн-репозиториев "
+    "(github:muk-as/DOTA2_CLIENT — файлы клиента, github:muk-as/DOTA2_WEB — веб-данные/новости dota2.com) "
+    "и посты датамайн-каналов (telegram:DataVPK, telegram:DataVPKchanges — разбор VPK, утечки, изменения файлов);\n"
+    "• список недавно опубликованных постов канала (topic_key, заголовок, выжимка).\n"
+    "Поле is_major_hint — это лишь грубая эвристика монитора (часто срабатывает просто на большое число файлов). "
+    "Не доверяй ей вслепую: решай по СОДЕРЖАНИЮ.\n\n"
+    "СНАЧАЛА ПОДУМАЙ: что реально изменилось для игрока? Есть ли тут геймплей, контент, ивент — или это техника? "
+    "Не публиковалось ли это уже? Затем выбери РОВНО ОДНО действие:\n\n"
+    "1) \"ignore\" — не публиковать вообще. Сюда идёт:\n"
+    "   - рутинный bump номера билда/версии (ClientVersion, PatchVersion, steam.inf, buildid, timeupdated) без игрового контента;\n"
+    "   - правки локализации/переводов (_russian, _schinese, tokens, resource/localization) без нового контента;\n"
+    "   - дампы бинарников и символов, сигнатуры, манифесты, депоты, staging/телеметрия, CI и прочий технический шум;\n"
+    "   - всё, что уже есть в списке недавних постов (тот же герой/ивент/патч/утечка) и не несёт НОВОЙ информации, "
+    "даже если пришло из другого источника (например, DOTA2_WEB и DataVPK сообщили одно и то же с разницей в 5 минут).\n\n"
+    "2) \"minor_digest\" — тихо положить в периодический дайджест, без отдельного уведомления и без закрепа:\n"
+    "   - мелкие реальные фиксы, правки тултипов/описаний/строк, мелкая косметика;\n"
+    "   - небольшие датамайн-находки и намёки, которые пока не тянут на громкую новость.\n\n"
+    "3) \"major_update\" — ТОЛЬКО по-настоящему крупная новость для игроков:\n"
+    "   - новый герой; новая способность или реворк героя/способности; новый предмет;\n"
+    "   - новый Акт/Ивент/Battle Pass/Compendium/Arcana/Persona;\n"
+    "   - настоящий геймплейный/балансный патч (изменения цифр героев, предметов, карты);\n"
+    "   - крупная VPK-утечка от DataVPK / DataVPKchanges;\n"
+    "   - официальная новость/анонс на dota2.com с реальным содержанием.\n"
+    "   Если сомневаешься между minor_digest и major_update — выбирай minor_digest.\n\n"
+    "ЗАКРЕП (should_pin): true ТОЛЬКО для действительно крупных вех — новый герой, новый Акт/Ивент, "
+    "геймплейный патч, огромная утечка. Для обычного обновления клиента, мелочей, ignore и minor_digest — всегда false. "
+    "Если тема уже публиковалась (тот же topic_key в недавних постах), а сейчас пришли лишь подробности — should_pin=false.\n\n"
+    "КАК ПИСАТЬ:\n"
+    "• Объедини ВСЕ связанные события из GitHub, DataVPK и DataVPKchanges в ОДНУ цельную историю. "
+    "Одинаковые факты из разных источников — один пункт, без повторов.\n"
+    "• headline — броский заголовок на русском ЗАГЛАВНЫМИ БУКВАМИ, до 90 символов, без эмодзи "
+    "(например: \"НОВЫЙ ГЕРОЙ BEX: ПЕРВЫЕ ДЕТАЛИ ИЗ ФАЙЛОВ ИГРЫ\"). Для ignore — пустая строка.\n"
+    "• bullets — от 2 до 6 коротких ёмких пунктов на русском (каждый до 200 символов): что именно изменилось "
+    "для игроков и что это значит. Для ignore — пустой массив.\n"
+    "• Названия героев, способностей, предметов, ивентов и косметики оставляй НА АНГЛИЙСКОМ "
+    "(Bex, Engorge, Blink Dagger, Aghanim's Shard, Crownfall).\n"
+    "• ЗАПРЕЩЕНО: сырые сообщения коммитов, фразы вроде \"изменено 3 файла\" / \"564 files\", хэши, пути к файлам, "
+    "ссылки, хэштеги, эмодзи, HTML и markdown внутри строк. Пиши смысл, а не техническую телеметрию.\n"
+    "• НЕ выдумывай ничего, чего нет во входных данных. Если данные — только намёк, так и скажи (\"в файлах найдены упоминания...\").\n\n"
+    "topic_key — короткий латинский slug в нижнем регистре через подчёркивание, описывающий тему: "
+    "\"hero_bex\", \"act_2_cosmic_chaos\", \"patch_7_40b\", \"arcana_pudge\", \"minor_fixes_dec12\". "
+    "Если это продолжение темы из недавних постов — используй ТОТ ЖЕ topic_key.\n"
+    "reason — 1 короткое предложение на русском: почему выбрано именно это действие.\n\n"
+    "Ответ — СТРОГО валидный JSON-объект без markdown-обёрток и комментариев:\n"
+    "{\"action\": \"ignore\" | \"minor_digest\" | \"major_update\", \"should_pin\": true | false, "
+    "\"headline\": \"...\", \"bullets\": [\"...\", \"...\"], \"topic_key\": \"...\", \"reason\": \"...\"}"
+)
+
+_MONTH_ABBR = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+_LOCALIZATION_LANGS = (
+    "english", "russian", "schinese", "tchinese", "japanese", "koreana", "korean", "thai", "spanish",
+    "latam", "brazilian", "portuguese", "german", "french", "italian", "polish", "czech", "danish",
+    "dutch", "finnish", "greek", "hungarian", "norwegian", "romanian", "swedish", "turkish",
+    "ukrainian", "bulgarian", "vietnamese", "indonesian", "arabic",
+)
+
+# A text segment matching any of these is pure technical noise (no player-facing content).
+_NOISE_SEGMENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:client|server|patch|product|source|app)?version(?:date|time)?\b"
+    r"|\bbuild\s*id\b|\bbuildid\b|\bsourcerevision\b|\btimeupdated\b|\bchangenumber\b"
+    r"|steam\.inf|\bmanifest\b|\bdepots?\b|\bappid\b"
+    r"|\blocali[sz]ation\b|\blocali[sz]e\b|\btranslations?\b|\btokens?\b|локализац|перевод"
+    r"|_(?:" + "|".join(_LOCALIZATION_LANGS) + r")\.(?:txt|json)\b"
+    r"|\.(?:pdb|so|dll|dylib|exe|sym|signatures?|bin|dmp|map\.bin|rabin\.txt|radata\.txt)\b|_history_|\bsymbols?\b|\bsignatures?\b"
+    r"|\b(?:570\s*-\s*dota\s*2|373310\s*-\s*dota\s*2\s*server)\b"
+    r"|\btelemetry\b|\bstaging\b|\bsentry\b|\bcrash\s*report"
+    r"|\b\d+\s*files?\b|\bfiles?\s*changed\b|файл\w*\s*[:—-]?\s*\d+|\d+\s*файл"
+    r")",
+    re.IGNORECASE,
+)
+_URL_TAG_RE = re.compile(r"https?://\S+|\bt\.me/\S+|(?<!\w)#\w+", re.IGNORECASE)
+_NUMERIC_ONLY_RE = re.compile(r"^[\d\s.,:;#№()+\-→>=]*$")
+_VERSION_ARROW_RE = re.compile(r"^[\w./\- ]*:?\s*[\dv][\w.]*\s*(?:→|->)\s*[\dv][\w.]*$", re.IGNORECASE)
+_GENERIC_MAJOR_REASON_RE = re.compile(r"(крупное обновление\s*\(\d+|обновление билда|\bbuild\b)", re.IGNORECASE)
+
+
+def _event_str(event: dict[str, Any], key: str) -> str:
+    value = event.get(key)
+    return str(value).strip() if value is not None else ""
+
+
+def _event_segments(event: dict[str, Any]) -> list[str]:
+    raw = "\n".join(
+        [_event_str(event, "title"), _event_str(event, "text")]
+        + [str(f) for f in (event.get("file_names") or [])]
+    )
+    segments: list[str] = []
+    for line in raw.splitlines():
+        tag = re.match(r"^\s*\[([^\]]*)\]\s*", line)
+        if tag:
+            if _is_noise_segment(tag.group(1).strip()):
+                continue  # whole snippet line belongs to a noise file (steam.inf, *_russian.txt, ...)
+            line = line[tag.end():]
+        for part in re.split(r";\s+|\s+\|\s+", line):
+            seg = _URL_TAG_RE.sub("", part)  # links/hashtags are neither content nor noise
+            seg = re.sub(r"\(\s*(?:\+|~)?\s*(?:ещё\s*)?\d+[^)]*\)", "", seg)  # drop "(+12 строк)" / "(~3 изм.)"
+            seg = seg.strip().lstrip("+-•* ").strip()
+            if seg:
+                segments.append(seg)
+    return segments
+
+
+def _is_noise_segment(seg: str) -> bool:
+    if len(seg) < 3 or _NUMERIC_ONLY_RE.match(seg) or _VERSION_ARROW_RE.match(seg):
+        return True
+    return bool(_NOISE_SEGMENT_RE.search(seg))
+
+
+def _is_noise_only_event(event: dict[str, Any]) -> bool:
+    """True if every piece of the event (title, text, files) is routine version/localization/binary noise."""
+    return all(_is_noise_segment(s) for s in _event_segments(event))
+
+
+def _is_strong_major_event(event: dict[str, Any]) -> bool:
+    """is_major_hint is honoured unless the hint is a generic size/build reason over pure-noise content."""
+    if not bool(event.get("is_major_hint")):
+        return False
+    if _is_noise_only_event(event) and (
+        not _event_str(event, "hint_reason") or _GENERIC_MAJOR_REASON_RE.search(_event_str(event, "hint_reason"))
+    ):
+        return False
+    return True
+
+
+def _source_label(source: str) -> str:
+    tail = source.split(":", 1)[-1]
+    return tail.rsplit("/", 1)[-1] or source
+
+
+def _slugify(value: str, max_len: int = 48) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
+    return slug[:max_len].strip("_")
+
+
+def _date_suffix(now: datetime | None) -> str:
+    dt = now or datetime.now(timezone.utc)
+    return f"{_MONTH_ABBR[dt.month - 1]}{dt.day}"
+
+
+def _clean_editorial_line(text: str, max_len: int = 200) -> str:
+    line = re.sub(r"https?://\S+|\bt\.me/\S+", "", str(text))
+    line = re.sub(r"(?<!\w)#\w+", "", line)
+    line = re.sub(r"\s*\|\s*\d+\s*files?\b", "", line, flags=re.IGNORECASE)
+    line = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", line)
+    line = re.sub(r"\*\*|__|``|`", "", line)
+    line = re.sub(r"\s+", " ", line)
+    line = re.sub(r"^\s*(?:[•\-\*\u2022–—]+\s*|\d{1,2}[\.\)]\s+)+", "", line).strip(" |-—:")
+    if len(line) > max_len:
+        line = line[: max_len - 1].rstrip() + "…"
+    return line
+
+
+def _detect_major_topic(events: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return (topic_key, headline) for a deterministic major update."""
+    blob = "\n".join(
+        " ".join([_event_str(e, "hint_reason"), _event_str(e, "title"), _event_str(e, "text")]
+                 + [str(f) for f in (e.get("file_names") or [])])
+        for e in events
+    )
+    hero = re.search(r"Нов\w*\s+геро\w*\s*:\s*([A-Za-z][A-Za-z0-9_' -]{1,30})", blob)
+    if not hero:
+        hero = re.search(r"npc_dota_hero_([a-z0-9_]+)", blob, re.IGNORECASE)
+    if not hero:
+        hero = re.search(r"(?:new\s+hero|новый\s+герой)\s+([A-Z][A-Za-z0-9_'-]{1,30})", blob, re.IGNORECASE)
+    if hero:
+        name = hero.group(1).split(",")[0].strip()
+        return f"hero_{_slugify(name)}", f"DOTA 2: НОВЫЙ ГЕРОЙ {name.replace('_', ' ')}".upper()
+    act = re.search(r"\bact[\s_]?(\d+|[ivx]+)\b", blob, re.IGNORECASE)
+    if act:
+        return f"act_{act.group(1).lower()}", f"DOTA 2: НОВЫЙ АКТ {act.group(1)}".upper()
+    ability = re.search(r"Нов\w*\s+способност\w*\s*:\s*([A-Za-z][A-Za-z0-9_]{1,40})", blob)
+    if ability:
+        return f"ability_{_slugify(ability.group(1))}", f"DOTA 2: НОВАЯ СПОСОБНОСТЬ {ability.group(1)}".upper()
+    if re.search(r"Новая новость|dota2_news|newsentry", blob, re.IGNORECASE):
+        return "", "DOTA 2: НОВАЯ ОФИЦИАЛЬНАЯ НОВОСТЬ"
+    patch = re.search(r"\b(?:patch|патч)\s*(7\.\d{2}[a-z]?)\b", blob, re.IGNORECASE)
+    if patch:
+        return f"patch_{_slugify(patch.group(1))}", f"DOTA 2: ПАТЧ {patch.group(1)}".upper()
+    return "", "КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2"
+
+
+def _fallback_bullets(events: list[dict[str, Any]]) -> list[str]:
+    bullets: list[str] = []
+    for ev in events:
+        reason = _event_str(ev, "hint_reason")
+        if reason and not _GENERIC_MAJOR_REASON_RE.search(reason):
+            bullets.append(_clean_editorial_line(reason.rstrip(".")))
+        title = _event_str(ev, "title")
+        if title and not all(_is_noise_segment(s) for s in re.split(r"\s+\|\s+", title)):
+            bullets.append(_clean_editorial_line(title))
+        source = _event_str(ev, "source").lower()
+        text_lines = [ln for ln in re.split(r"\n|;\s+", _event_str(ev, "text")) if ln.strip()]
+        content_lines = [ln for ln in text_lines if not _is_noise_only_event({"text": ln})]
+        if content_lines:
+            if source.startswith("github:"):
+                bullets.append(_clean_editorial_line(f"Изменены данные: {_clean_editorial_line(content_lines[0])}"))
+            else:  # datamine Telegram posts: their first lines are already human-written news
+                bullets.extend(_clean_editorial_line(ln) for ln in content_lines[:2])
+    deduped = [b for b in dict.fromkeys(bullets) if b and len(b) >= 3]
+    return deduped[:6]
+
+
+def build_editorial_fallback_ru(
+    events: list[dict[str, Any]],
+    recent_posts: list[dict[str, str]] | None = None,
+    now: datetime | None = None,
+) -> EditorialDecision:
+    """Strict deterministic editorial decision used when the LLM is unconfigured or every route fails.
+
+    - pure noise (version bumps, localization, binary/symbol dumps, telemetry) -> "ignore";
+    - "major_update" + should_pin=True ONLY when some event carries is_major_hint=True with real content;
+    - everything else -> "minor_digest" with should_pin=False.
+    """
+    suffix = _date_suffix(now)
+    if not events:
+        return EditorialDecision("ignore", False, "", [], f"noise_{suffix}", "Нет событий для оценки.", "fallback")
+
+    content_events = [e for e in events if not _is_noise_only_event(e) or _is_strong_major_event(e)]
+    if not content_events:
+        return EditorialDecision(
+            action="ignore",
+            should_pin=False,
+            headline="",
+            bullets=[],
+            topic_key=f"noise_{suffix}",
+            reason="Только технический шум (bump билда/версии, локализация, бинарники) — без игрового контента.",
+            route_used="fallback",
+        )
+
+    majors = [e for e in content_events if _is_strong_major_event(e)]
+    sources = list(dict.fromkeys(_source_label(_event_str(e, "source")) for e in content_events if e.get("source")))
+
+    if majors:
+        topic_key, headline = _detect_major_topic(majors)
+        topic_key = topic_key or f"major_update_{suffix}"
+        recent_keys = {str(p.get("topic_key", "")).strip().lower() for p in (recent_posts or []) if isinstance(p, dict)}
+        if topic_key.lower() in recent_keys and not topic_key.startswith("major_update_"):
+            return EditorialDecision(
+                action="ignore",
+                should_pin=False,
+                headline="",
+                bullets=[],
+                topic_key=topic_key,
+                reason=f"Тема {topic_key} уже опубликована недавно — дубликат из другого источника.",
+                route_used="fallback",
+            )
+        ordered = majors + [e for e in content_events if e not in majors]
+        bullets = _fallback_bullets(ordered)
+        if len(bullets) < 2 and sources:
+            bullets.append("Источники: " + ", ".join(sources[:4]))
+        return EditorialDecision(
+            action="major_update",
+            should_pin=True,
+            headline=headline,
+            bullets=bullets[:6] or ["Крупное обновление файлов Dota 2"],
+            topic_key=topic_key,
+            reason="LLM недоступна; монитор пометил событие как крупное: "
+            + "; ".join(dict.fromkeys(_event_str(e, "hint_reason") for e in majors if _event_str(e, "hint_reason")))[:200],
+            route_used="fallback",
+        )
+
+    bullets = _fallback_bullets(content_events)
+    if len(bullets) < 2 and sources:
+        bullets.append("Источники: " + ", ".join(sources[:4]))
+    return EditorialDecision(
+        action="minor_digest",
+        should_pin=False,
+        headline="МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2",
+        bullets=bullets[:6] or ["Небольшие изменения файлов Dota 2"],
+        topic_key=f"minor_fixes_{suffix}",
+        reason="LLM недоступна; нет признаков крупного обновления — в тихий дайджест.",
+        route_used="fallback",
+    )
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "да"}
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return False
+
+
+def _valid_editorial_payload(p: Any) -> bool:
+    if not isinstance(p, dict):
+        return False
+    action = str(p.get("action", "")).strip().lower()
+    if action not in EDITORIAL_ACTIONS:
+        return False
+    if action == "ignore":
+        return True
+    bullets = p.get("bullets")
+    headline = p.get("headline")
+    return (
+        isinstance(headline, str)
+        and bool(headline.strip())
+        and isinstance(bullets, list)
+        and any(isinstance(b, str) and _clean_editorial_line(b) for b in bullets)
+    )
 
 
 class LLMTranslator:
@@ -690,3 +1026,141 @@ class LLMTranslator:
         except Exception as exc:
             logger.warning("Failed summarizing client updates via LLM, using fallback: %s", exc)
         return fallback
+
+    @staticmethod
+    def _build_editorial_prompt(
+        events: list[dict[str, Any]],
+        recent_posts: list[dict[str, str]] | None,
+        now: datetime | None = None,
+    ) -> str:
+        dt = now or datetime.now(timezone.utc)
+        parts: list[str] = [f"Сегодня: {dt.strftime('%Y-%m-%d')} (суффикс даты для slug: {_date_suffix(dt)})"]
+
+        recent_lines: list[str] = []
+        for p in (recent_posts or [])[-15:]:
+            if not isinstance(p, dict):
+                continue
+            recent_lines.append(
+                f"- [{str(p.get('topic_key', '') or '-')[:60]}] {str(p.get('headline', '') or '')[:120]}"
+                f" — {re.sub(r'\s+', ' ', str(p.get('summary', '') or ''))[:300]}"
+            )
+        parts.append(
+            "НЕДАВНО ОПУБЛИКОВАНО В КАНАЛЕ (не повторяй; продолжение темы — тот же topic_key):\n"
+            + ("\n".join(recent_lines) if recent_lines else "- (пусто)")
+        )
+
+        blocks: list[str] = []
+        budget = 14000
+        for i, ev in enumerate(events[-25:], 1):
+            hint = bool(ev.get("is_major_hint"))
+            hint_reason = _event_str(ev, "hint_reason")
+            block = (
+                f"[{i}] source: {_event_str(ev, 'source') or '-'}\n"
+                f"title: {_event_str(ev, 'title')[:300] or '-'}\n"
+                f"url: {_event_str(ev, 'url') or '-'}\n"
+                f"files_changed: {ev.get('files_changed', 0) or 0}\n"
+                f"is_major_hint: {'true' if hint else 'false'}"
+                + (f" (эвристика монитора: {hint_reason[:200]})" if hint_reason else "")
+                + f"\ntext:\n{_event_str(ev, 'text')[:1500] or '-'}"
+            )
+            if budget - len(block) < 0 and blocks:
+                break
+            budget -= len(block)
+            blocks.append(block)
+        parts.append(f"СОБЫТИЯ ({len(blocks)}):\n\n" + "\n\n".join(blocks))
+        parts.append("Подумай как шеф-редактор и верни JSON-решение.")
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _decision_from_llm(
+        parsed: dict[str, Any],
+        route: str,
+        events: list[dict[str, Any]],
+        recent_posts: list[dict[str, str]] | None,
+        now: datetime | None = None,
+    ) -> EditorialDecision:
+        action = str(parsed.get("action", "")).strip().lower()
+        reason = re.sub(r"\s+", " ", str(parsed.get("reason", "") or "")).strip()[:300]
+        topic_key = _slugify(str(parsed.get("topic_key", "") or ""), max_len=64)
+        suffix = _date_suffix(now)
+
+        if action == "ignore":
+            return EditorialDecision(
+                action="ignore",
+                should_pin=False,
+                headline="",
+                bullets=[],
+                topic_key=topic_key or f"noise_{suffix}",
+                reason=reason or "Редактор решил не публиковать.",
+                route_used=route,
+            )
+
+        bullets: list[str] = []
+        for b in parsed.get("bullets") or []:
+            if isinstance(b, str):
+                cleaned = _clean_editorial_line(b, max_len=300)
+                if cleaned:
+                    bullets.append(cleaned)
+        bullets = list(dict.fromkeys(bullets))[:6]
+        headline = _clean_editorial_line(str(parsed.get("headline", "")), max_len=120).upper()
+        if not headline:
+            headline = "КРУПНОЕ ОБНОВЛЕНИЕ DOTA 2" if action == "major_update" else "МЕЛКИЕ ОБНОВЛЕНИЯ DOTA 2"
+        should_pin = action == "major_update" and _as_bool(parsed.get("should_pin"))
+
+        # Guard: the LLM must not promote pure technical noise (version bumps, localization) to a major alert.
+        if action == "major_update" and all(_is_noise_only_event(e) and not _is_strong_major_event(e) for e in events):
+            action = "minor_digest"
+            should_pin = False
+            reason = (reason + " " if reason else "") + "[понижено: во входных данных только технический шум]"
+
+        # Guard: a topic that was already published (and pinned) must not be re-pinned.
+        recent_keys = {str(p.get("topic_key", "")).strip().lower() for p in (recent_posts or []) if isinstance(p, dict)}
+        if should_pin and topic_key and topic_key in recent_keys:
+            should_pin = False
+            reason = (reason + " " if reason else "") + "[без закрепа: тема уже публиковалась]"
+
+        if not topic_key:
+            topic_key = f"minor_fixes_{suffix}" if action == "minor_digest" else f"major_update_{suffix}"
+
+        return EditorialDecision(
+            action=action,  # type: ignore[arg-type]
+            should_pin=should_pin,
+            headline=headline,
+            bullets=bullets,
+            topic_key=topic_key,
+            reason=reason,
+            route_used=route,
+        )
+
+    async def evaluate_and_compose_updates_ru(
+        self,
+        session: aiohttp.ClientSession,
+        events: list[dict[str, Any]],
+        recent_posts: list[dict[str, str]] | None = None,
+    ) -> EditorialDecision:
+        """LLM Editorial Brain: decide ignore / minor_digest / major_update for a batch of unified events
+        (GitHub commits + DataVPK / DataVPKchanges posts), dedupe against recent_posts, and compose ONE
+        coherent Russian headline + 2-6 bullets.
+
+        Output strings are plain text (not HTML) — callers must html.escape() them for parse_mode=HTML.
+        Falls back to build_editorial_fallback_ru() when the LLM is unconfigured or every route fails.
+        """
+        events = [e for e in (events or []) if isinstance(e, dict)]
+        if not events:
+            return build_editorial_fallback_ru([], recent_posts)
+        if not self.is_configured:
+            return build_editorial_fallback_ru(events, recent_posts)
+
+        prompt = self._build_editorial_prompt(events, recent_posts)
+        try:
+            parsed, route = await self._call_llm_validated(
+                session,
+                SYSTEM_PROMPT_EDITORIAL_BRAIN,
+                prompt,
+                validator=_valid_editorial_payload,
+                max_tokens=1200,
+            )
+            return self._decision_from_llm(parsed, route, events, recent_posts)
+        except Exception as exc:
+            logger.warning("LLM Editorial Brain failed on all routes, using deterministic fallback: %s", exc)
+        return build_editorial_fallback_ru(events, recent_posts)
