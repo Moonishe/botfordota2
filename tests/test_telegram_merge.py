@@ -636,3 +636,107 @@ async def test_process_and_send_news_batch_records_editorial_post(tmp_path) -> N
     recent2 = app.state.get_recent_editorial_posts()
     assert len(recent2) == 2
     assert recent2[-1]["topic_key"].startswith("news_digest_")
+
+
+@pytest.mark.asyncio
+async def test_patch_library_and_cmd_patches_and_cached_cmd_patch(tmp_path) -> None:
+    app = _make_app(tmp_path)
+    app._http_session = SimpleNamespace()  # type: ignore[assignment]
+    app.state.save_patch_library_entry(
+        patch_number="7.42a",
+        patch_name="7.42a",
+        badge="MINOR CHANGE",
+        heroes_count=40,
+        items_count=3,
+        telegraph_pages=[
+            ("Dota 2 — Патч 7.42a (RU) (Часть 1/2)", "https://telegra.ph/patch-742a-1"),
+            ("Dota 2 — Патч 7.42a (RU) (Часть 2/2)", "https://telegra.ph/patch-742a-2"),
+        ],
+        updated_at=1795507200.0,
+    )
+
+    msg = SimpleNamespace(
+        chat=SimpleNamespace(id="-1001"),
+        from_user=SimpleNamespace(id=555),
+        answer=AsyncMock(),
+    )
+    await app.cmd_patches(msg)  # type: ignore[arg-type]
+    assert msg.answer.await_count == 1
+    text = msg.answer.await_args.args[0]
+    assert "7.42A" in text
+    assert "ч.1" in text and "ч.2" in text
+    kb = msg.answer.await_args.kwargs["reply_markup"]
+    assert kb.inline_keyboard[0][0].url == "https://telegra.ph/patch-742a-1"
+
+    # /patch 7.42a serves directly from library without calling LLM or dota_monitor.fetch_patch_details
+    app.dota_monitor.fetch_patch_details = AsyncMock()  # type: ignore[method-assign]
+    msg2 = SimpleNamespace(
+        chat=SimpleNamespace(id="-1001"),
+        from_user=SimpleNamespace(id=555),
+        answer=AsyncMock(),
+    )
+    await app.cmd_patch(msg2, SimpleNamespace(args="7.42a"))  # type: ignore[arg-type]
+    assert app.dota_monitor.fetch_patch_details.await_count == 0
+    assert msg2.answer.await_count == 1
+    assert "ИЗ БИБЛИОТЕКИ" in msg2.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_news_banner_photo_card_and_major_hero_photo_card(tmp_path) -> None:
+    from bot.monitors.dota_monitor import DotaNewsItem
+
+    app = _make_app(tmp_path)
+    app.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=701))  # type: ignore[method-assign]
+    app.bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=702))  # type: ignore[method-assign]
+    app.translator.translate_news_event = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "title_ru": "Космический хаос",
+            "subtitle_ru": "Акт II",
+            "summary_ru": "Новый кооперативный ивент уже в игре.",
+            "body_html_ru": "<p>Подробности</p>",
+        }
+    )
+    app.telegraph.publish_news = AsyncMock(return_value="https://telegra.ph/cosmic-chaos")  # type: ignore[method-assign]
+
+    item = DotaNewsItem(
+        gid="689775303935921243",
+        title="Cosmic Chaos",
+        url="https://www.dota2.com/newsentry/689775303935921243",
+        author="Valve",
+        contents="[img]{STEAM_CLAN_IMAGE}/3703047/cosmic.png[/img]",
+        date=1795507200,
+        feedname="steam_community_announcements",
+        image_url="https://clan.fastly.steamstatic.com/images/3703047/cosmic.png",
+    )
+    await app.process_and_send_news_batch(None, [item], target_chat_id="-1001", pin=True)  # type: ignore[arg-type]
+
+    assert app.bot.send_photo.await_count == 1
+    assert app.bot.send_photo.await_args.kwargs["photo"] == "https://clan.fastly.steamstatic.com/images/3703047/cosmic.png"
+    assert app.bot.send_document.await_count == 1
+    assert app.bot.send_document.await_args.kwargs["disable_notification"] is True
+    # Pinned the photo banner card (701), not the quiet HTML doc
+    assert app.bot.pin_chat_message.await_args.kwargs["message_id"] == 701
+
+    # Major hero card uses verified portrait
+    app._verify_image_url = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    decision = EditorialDecision(
+        action="major_update",
+        should_pin=True,
+        headline="НОВЫЙ ГЕРОЙ AXE",
+        bullets=["Вышел новый герой Axe с обновлёнными способностями."],
+        topic_key="hero_axe",
+        reason="Новый герой",
+    )
+    ev = {
+        "source": "github:muk-as/DOTA2_WEB",
+        "id": "h1",
+        "title": "axe.json",
+        "text": "Added axe.json",
+        "url": "https://github.com/muk-as/DOTA2_WEB/commit/h1",
+        "files_changed": 1,
+        "is_major_hint": True,
+        "hint_reason": "Новый герой: axe",
+    }
+    await app._publish_major(None, decision, [ev])  # type: ignore[arg-type]
+    assert app.bot.send_photo.await_count == 2
+    assert app.bot.send_photo.await_args.kwargs["photo"].endswith("/heroes/axe.png")

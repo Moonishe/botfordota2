@@ -737,3 +737,26 @@ async def test_github_monitor_pending_etag_preserved_across_pages_and_no_new_com
     session.get.side_effect = fake_get_multipage
     assert await monitor._poll_repo(session, repo) == []
     assert monitor._etags[repo] == '"etag-page1"'
+
+
+def test_extract_steam_news_image_and_channel_photo_url() -> None:
+    from bot.monitors.dota_monitor import extract_steam_news_image
+    from bot.monitors.telegram_channel_monitor import parse_telegram_channel_html
+
+    bb = "[img]{STEAM_CLAN_IMAGE}/3703047/banner_act2.png[/img] Welcome to Act II!"
+    assert extract_steam_news_image(bb) == "https://clan.fastly.steamstatic.com/images/3703047/banner_act2.png"
+    assert extract_steam_news_image('<img src="https://cdn.dota2.com/event.jpg">') == "https://cdn.dota2.com/event.jpg"
+    assert extract_steam_news_image("No images here") == ""
+
+    html_photo = """
+    <div class="tgme_widget_message js-widget_message" data-post="DataVPK/301">
+      <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.cdn-telegram.org/file/hero_bex.jpg')"></a>
+      <div class="tgme_widget_message_text js-message_text">Новый герой Bex найден в файлах клиента!</div>
+      <time datetime="2026-12-12T10:00:00+00:00"></time>
+    </div>
+    """
+    posts, max_id = parse_telegram_channel_html(html_photo, "DataVPK")
+    assert max_id == 301
+    assert len(posts) == 1
+    assert posts[0].image_url == "https://cdn4.cdn-telegram.org/file/hero_bex.jpg"
+    assert posts[0].to_event_dict()["image_url"] == "https://cdn4.cdn-telegram.org/file/hero_bex.jpg"

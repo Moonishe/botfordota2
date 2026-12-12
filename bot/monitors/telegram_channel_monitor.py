@@ -81,6 +81,7 @@ class ChannelPost:
     published_at: str
     is_major_hint: bool = False
     hint_reason: str = ""
+    image_url: str = ""
 
     def to_event_dict(self) -> dict[str, Any]:
         """Convert post into the unified event dictionary consumed by the LLM Editorial Brain."""
@@ -97,6 +98,7 @@ class ChannelPost:
             "is_major_hint": self.is_major_hint,
             "hint_reason": self.hint_reason,
             "published_at": self.published_at,
+            "image_url": self.image_url,
         }
 
 
@@ -142,6 +144,7 @@ class _TelegramWebChannelParser(HTMLParser):
         self._current_post_id: int | None = None
         self._current_is_service: bool = False
         self._current_published_at: str = ""
+        self._current_image_url: str = ""
         self._text_parts: list[str] = []
 
         self._in_text: bool = False
@@ -221,6 +224,12 @@ class _TelegramWebChannelParser(HTMLParser):
                     self._text_parts.append("\n\n")
                 return
 
+        if tag == "a" and "tgme_widget_message_photo_wrap" in classes and not self._current_image_url:
+            style = attr_map.get("style", "")
+            bg_m = re.search(r"background-image:\s*url\(['\"]?(https?://[^'\")]+)['\"]?\)", style, re.IGNORECASE)
+            if bg_m:
+                self._current_image_url = bg_m.group(1).strip()
+
         if tag == "time":
             dt = attr_map.get("datetime", "").strip()
             if dt:
@@ -286,6 +295,7 @@ class _TelegramWebChannelParser(HTMLParser):
         post_id = self._current_post_id
         is_service = self._current_is_service
         published_at = self._current_published_at
+        image_url = self._current_image_url
         text = _clean_post_text("".join(self._text_parts))
 
         self._in_message = False
@@ -293,6 +303,7 @@ class _TelegramWebChannelParser(HTMLParser):
         self._current_post_id = None
         self._current_is_service = False
         self._current_published_at = ""
+        self._current_image_url = ""
         self._text_parts = []
         self._in_text = False
         self._text_div_depth = 0
@@ -315,6 +326,7 @@ class _TelegramWebChannelParser(HTMLParser):
                 published_at=published_at,
                 is_major_hint=is_major_hint,
                 hint_reason=hint_reason,
+                image_url=image_url,
             )
         )
 

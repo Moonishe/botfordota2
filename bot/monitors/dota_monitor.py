@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import logging
+import re
 from typing import Any
 
 import aiohttp
@@ -7,6 +8,27 @@ import aiohttp
 from bot.state import StateStore
 
 logger = logging.getLogger(__name__)
+
+STEAM_CLAN_IMAGE_BASE = "https://clan.fastly.steamstatic.com/images"
+_IMG_BBCODE_RE = re.compile(r"\[img\]\s*([^\[\]\s]+)\s*\[/img\]", re.IGNORECASE)
+_IMG_HTML_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_IMG_DIRECT_RE = re.compile(r"https?://[^\s\"'<>]+\.(?:png|jpe?g|webp)(?:\?[^\s\"'<>]*)?", re.IGNORECASE)
+
+
+def extract_steam_news_image(contents: str) -> str:
+    """Extract first official banner image URL from Steam News BBCode/HTML contents."""
+    if not contents:
+        return ""
+    for pattern in (_IMG_BBCODE_RE, _IMG_HTML_RE, _IMG_DIRECT_RE):
+        m = pattern.search(contents)
+        if not m:
+            continue
+        raw = m.group(1 if pattern in (_IMG_BBCODE_RE, _IMG_HTML_RE) else 0).strip()
+        resolved = raw.replace("{STEAM_CLAN_IMAGE}", STEAM_CLAN_IMAGE_BASE)
+        resolved = resolved.replace("{STEAM_CLAN_LOC_IMAGE}", STEAM_CLAN_IMAGE_BASE)
+        if resolved.lower().startswith(("http://", "https://")):
+            return resolved
+    return ""
 
 
 @dataclass
@@ -26,6 +48,7 @@ class DotaNewsItem:
     contents: str
     date: int
     feedname: str
+    image_url: str = ""
 
 
 class DotaMonitor:
@@ -106,15 +129,17 @@ class DotaMonitor:
         for item in items:
             if item.get("feedname") == "steam_community_announcements" or item.get("is_external_url") is False:
                 gid = str(item["gid"])
+                contents = item.get("contents", "")
                 results.append(
                     DotaNewsItem(
                         gid=gid,
                         title=item.get("title", "Dota 2 Update"),
                         url=item.get("url", f"https://www.dota2.com/newsentry/{gid}"),
                         author=item.get("author", "Valve"),
-                        contents=item.get("contents", ""),
+                        contents=contents,
                         date=int(item.get("date", 0)),
                         feedname=item.get("feedname", ""),
+                        image_url=extract_steam_news_image(contents),
                     )
                 )
                 if len(results) >= count:
@@ -144,15 +169,17 @@ class DotaMonitor:
             if not self.state.is_news_seen(gid):
                 # Only treat official Valve announcements / major feeds as news events
                 if item.get("feedname") == "steam_community_announcements" or item.get("is_external_url") is False:
+                    contents = item.get("contents", "")
                     new_items.append(
                         DotaNewsItem(
                             gid=gid,
                             title=item.get("title", "Dota 2 Update"),
                             url=item.get("url", f"https://www.dota2.com/newsentry/{gid}"),
                             author=item.get("author", "Valve"),
-                            contents=item.get("contents", ""),
+                            contents=contents,
                             date=int(item.get("date", 0)),
                             feedname=item.get("feedname", ""),
+                            image_url=extract_steam_news_image(contents),
                         )
                     )
                 else:

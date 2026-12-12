@@ -23,6 +23,7 @@ class StateStore:
             "pending_minor_since": 0.0,  # wall-clock ts when the current minor batch started
             "recent_editorial_posts": [],  # last published {topic_key, headline, summary, ts}
             "active_posts": {},       # "major"/"minor" -> live-editable post metadata
+            "patch_library": {},      # patch_number -> {patch_name, badge, heroes_count, items_count, telegraph_pages, html_path, updated_at}
         }
         self.load()
 
@@ -267,3 +268,58 @@ class StateStore:
         else:
             active[kind] = post
         self.save()
+
+    # --- Patch library cache (already translated patches + Telegraph links) ---
+
+    def save_patch_library_entry(
+        self,
+        patch_number: str,
+        patch_name: str,
+        badge: str,
+        heroes_count: int,
+        items_count: int,
+        telegraph_pages: list[tuple[str, str]],
+        html_path: str = "",
+        updated_at: float = 0.0,
+        max_entries: int = 50,
+    ) -> None:
+        key = str(patch_number).strip().lower()
+        if not key:
+            return
+        lib = self.data.setdefault("patch_library", {})
+        if not isinstance(lib, dict):
+            lib = {}
+            self.data["patch_library"] = lib
+        lib[key] = {
+            "patch_number": str(patch_number).strip(),
+            "patch_name": str(patch_name).strip() or str(patch_number).strip(),
+            "badge": str(badge).strip(),
+            "heroes_count": int(heroes_count),
+            "items_count": int(items_count),
+            "telegraph_pages": [{"title": str(t), "url": str(u)} for t, u in telegraph_pages if u],
+            "html_path": str(html_path),
+            "updated_at": float(updated_at),
+        }
+        if len(lib) > max_entries:
+            ordered = sorted(lib.items(), key=lambda kv: float(kv[1].get("updated_at", 0.0)))
+            for old_k, _ in ordered[: len(lib) - max_entries]:
+                lib.pop(old_k, None)
+        self.save()
+
+    def get_patch_library_entry(self, patch_number: str) -> dict[str, Any] | None:
+        key = str(patch_number).strip().lower()
+        if not key:
+            return None
+        lib = self.data.get("patch_library", {})
+        if not isinstance(lib, dict):
+            return None
+        entry = lib.get(key)
+        return dict(entry) if isinstance(entry, dict) else None
+
+    def list_patch_library(self, limit: int = 15) -> list[dict[str, Any]]:
+        lib = self.data.get("patch_library", {})
+        if not isinstance(lib, dict):
+            return []
+        items = [dict(v) for v in lib.values() if isinstance(v, dict)]
+        items.sort(key=lambda x: float(x.get("updated_at", 0.0)), reverse=True)
+        return items[:limit]

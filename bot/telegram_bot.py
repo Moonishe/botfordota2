@@ -3,6 +3,7 @@ import html
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -19,7 +20,7 @@ from bot.config import Settings
 from bot.monitors.dota_monitor import DotaMonitor, DotaNewsItem, DotaPatch
 from bot.monitors.github_monitor import GitHubMonitor, RepoChange
 from bot.monitors.telegram_channel_monitor import ChannelPost, TelegramChannelMonitor
-from bot.services.dota_assets import DotaAssets
+from bot.services.dota_assets import CDN_BASE, DotaAssets
 from bot.services.html_renderer import HtmlRenderer, classify_patch_kind
 from bot.services.llm_translator import EditorialDecision, LLMTranslator, _slugify, build_editorial_fallback_ru
 from bot.services.telegraph_publisher import TelegraphPublisher
@@ -156,6 +157,7 @@ def channel_post_to_event(post: ChannelPost, now: float | None = None) -> dict[s
             "is_major_hint": bool(getattr(post, "is_major_hint", False)),
             "hint_reason": str(getattr(post, "hint_reason", "") or ""),
             "published_at": str(getattr(post, "published_at", "") or ""),
+            "image_url": str(getattr(post, "image_url", "") or ""),
         }
     ev["ts"] = ts
     ev["label"] = f"{channel} #{post_id}"
@@ -168,7 +170,19 @@ def _event_key(event: dict[str, Any]) -> tuple[str, str]:
 
 def _compact_event(event: dict[str, Any]) -> dict[str, Any]:
     """Shrink an event for persistence inside an active live-editable post."""
-    keep = ("source", "id", "title", "url", "files_changed", "is_major_hint", "hint_reason", "ts", "published_at", "label")
+    keep = (
+        "source",
+        "id",
+        "title",
+        "url",
+        "files_changed",
+        "is_major_hint",
+        "hint_reason",
+        "ts",
+        "published_at",
+        "label",
+        "image_url",
+    )
     compact = {k: event.get(k) for k in keep if k in event}
     compact["text"] = str(event.get("text", ""))[:1200]
     if event.get("file_names"):
@@ -374,25 +388,36 @@ class DotaBotApp:
         self.router.message.register(self.cmd_check_now, Command("check_now"))
         self.router.message.register(self.cmd_brain_flush, Command("brain_flush"))
         self.router.message.register(self.cmd_patch, Command("patch", "latest_patch"))
+        self.router.message.register(self.cmd_patches, Command("patches", "patchlinks"))
         self.router.message.register(self.cmd_news, Command("news", "latest_news"))
         self.router.callback_query.register(self.on_feedback, F.data.startswith("fb:"))
 
-    def build_feedback_keyboard(self, msg_key: str) -> InlineKeyboardMarkup:
+    def build_feedback_keyboard(
+        self,
+        msg_key: str,
+        url_buttons: list[tuple[str, str]] | None = None,
+    ) -> InlineKeyboardMarkup:
         likes, dislikes = self.state.get_feedback_counts(msg_key)
-        return InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text=f"👍 Перевод норм ({likes})",
-                        callback_data=f"fb:like:{msg_key}",
-                    ),
-                    InlineKeyboardButton(
-                        text=f"👎 Перевод кривой ({dislikes})",
-                        callback_data=f"fb:dislike:{msg_key}",
-                    ),
-                ]
+        rows: list[list[InlineKeyboardButton]] = []
+        if url_buttons:
+            valid_urls = [(lbl, u) for lbl, u in url_buttons if u.strip().lower().startswith(("http://", "https://"))]
+            # Put up to 2 URL buttons per row
+            for idx in range(0, len(valid_urls), 2):
+                chunk = valid_urls[idx : idx + 2]
+                rows.append([InlineKeyboardButton(text=lbl[:48], url=u) for lbl, u in chunk])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👍 Перевод норм ({likes})",
+                    callback_data=f"fb:like:{msg_key}",
+                ),
+                InlineKeyboardButton(
+                    text=f"👎 Перевод кривой ({dislikes})",
+                    callback_data=f"fb:dislike:{msg_key}",
+                ),
             ]
         )
+        return InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def on_feedback(self, callback: CallbackQuery) -> None:
         if not callback.data or not callback.from_user:
@@ -410,9 +435,16 @@ class DotaBotApp:
         except Exception:
             pass
         if callback.message:
+            preserved_urls: list[tuple[str, str]] = []
+            existing_markup = getattr(callback.message, "reply_markup", None)
+            if existing_markup and getattr(existing_markup, "inline_keyboard", None):
+                for row in existing_markup.inline_keyboard:
+                    for btn in row:
+                        if getattr(btn, "url", None):
+                            preserved_urls.append((str(btn.text), str(btn.url)))
             try:
                 await callback.message.edit_reply_markup(
-                    reply_markup=self.build_feedback_keyboard(msg_key)
+                    reply_markup=self.build_feedback_keyboard(msg_key, url_buttons=preserved_urls or None)
                 )
             except Exception:
                 pass
@@ -452,6 +484,118 @@ class DotaBotApp:
                 disable_web_page_preview=True,
                 disable_notification=disable_notification,
             )
+
+    async def _send_photo_safe(
+        self,
+        chat_id: str | int,
+        photo_url: str,
+        caption: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        disable_notification: bool = False,
+    ) -> Message | None:
+        """Send a photo card if Telegram accepts the image URL; return None on error so callers fall back."""
+        if not photo_url or not photo_url.strip().lower().startswith(("http://", "https://")):
+            return None
+        if len(caption) > 1024:
+            return None
+        for attempt in range(2):
+            try:
+                return await self.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=photo_url.strip(),
+                    caption=caption,
+                    reply_markup=reply_markup,
+                    disable_notification=disable_notification,
+                )
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(exc.retry_after + 1)
+                    continue
+                logger.warning("Rate limited sending photo %s: %s", photo_url, exc)
+                return None
+            except Exception as exc:
+                logger.warning("Could not send photo card (%s): %s", photo_url, exc)
+                return None
+        return None
+
+    async def _edit_group_caption_safe(self, message_id: int, caption: str) -> bool:
+        """Edit a photo post caption in the target group."""
+        if len(caption) > 1024:
+            return False
+        for attempt in range(2):
+            try:
+                await self.bot.edit_message_caption(
+                    chat_id=self.settings.telegram_chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                )
+                return True
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return True
+                logger.warning("Could not edit caption %s: %s", message_id, exc)
+                return False
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(exc.retry_after + 1)
+                    continue
+                logger.warning("Rate limited editing caption %s: %s", message_id, exc)
+                return False
+            except Exception as exc:
+                logger.warning("Could not edit caption %s: %s", message_id, exc)
+                return False
+        return False
+
+    async def _verify_image_url(self, session: aiohttp.ClientSession, url: str) -> bool:
+        """Quick HEAD check so broken CDN URLs (e.g. unreleased datamined hero) don't fail send_photo."""
+        try:
+            async with session.head(
+                url,
+                headers={"User-Agent": "botfordota2/1.0"},
+                timeout=aiohttp.ClientTimeout(total=4),
+                allow_redirects=True,
+            ) as resp:
+                ctype = resp.headers.get("Content-Type", "").lower()
+                return resp.status == 200 and (ctype.startswith("image/") or not ctype)
+        except Exception:
+            return False
+
+    async def _resolve_major_event_image(
+        self,
+        session: aiohttp.ClientSession,
+        topic_key: str,
+        events: list[dict[str, Any]],
+    ) -> str:
+        """Resolve an official hero portrait or DataVPK event image for a major card."""
+        hero_slug = ""
+        t_low = str(topic_key or "").strip().lower()
+        if t_low.startswith("hero_") and len(t_low) > 5:
+            hero_slug = re.sub(r"[^a-z0-9_]+", "", t_low.removeprefix("hero_"))
+
+        if not hero_slug:
+            for ev in events:
+                hint = str(ev.get("hint_reason", "") or "").lower()
+                if "новый герой" in hint or "new hero" in hint:
+                    for fn in ev.get("file_names") or []:
+                        fn_l = str(fn).lower().replace("\\", "/")
+                        m = re.search(r"dota2_heroes/(?:global/)?([a-z0-9_]+)\.json$", fn_l)
+                        if m:
+                            hero_slug = m.group(1)
+                            break
+                if hero_slug:
+                    break
+
+        if hero_slug:
+            portrait_url = f"{CDN_BASE}/heroes/{hero_slug}.png"
+            if await self._verify_image_url(session, portrait_url):
+                return portrait_url
+
+        for ev in events:
+            img = str(ev.get("image_url", "") or "").strip()
+            if img.lower().startswith(("http://", "https://")):
+                return img
+
+        return ""
 
     async def _edit_group_message_safe(self, message_id: int, text: str) -> bool:
         """Edit a group message handling 'message is not modified' and RetryAfter."""
@@ -627,8 +771,13 @@ class DotaBotApp:
             else:
                 m_headline = headline or str(active.get("headline", ""))
                 m_bullets = _merge_bullets(list(active.get("bullets", [])), bullets)
-            text = format_editorial_post_html(m_headline, m_bullets, merged_events, kind="major")
-            if await self._edit_group_message_safe(int(active["message_id"]), text):
+            full_text = format_editorial_post_html(m_headline, m_bullets, merged_events, kind="major")
+            if active.get("is_photo"):
+                # Only edit photo caption if full content fits without losing bullets; else start fresh text post
+                edit_ok = len(full_text) <= 1024 and await self._edit_group_caption_safe(int(active["message_id"]), full_text)
+            else:
+                edit_ok = await self._edit_group_message_safe(int(active["message_id"]), full_text)
+            if edit_ok:
                 pinned = bool(active.get("pinned"))
                 if should_pin and not pinned:
                     pinned = await self._pin_safe(chat_id, int(active["message_id"]))
@@ -654,7 +803,15 @@ class DotaBotApp:
             logger.info("Live-edit of major post %s failed; sending a new post", active.get("message_id"))
 
         text = format_editorial_post_html(headline, bullets, events, kind="major")
-        msg = await self._send_group_message_safe(text)
+        image_url = await self._resolve_major_event_image(session, topic_key, events)
+        msg: Message | None = None
+        sent_as_photo = False
+        if image_url and len(text) <= 1024:
+            msg = await self._send_photo_safe(chat_id, image_url, text)
+            if msg is not None:
+                sent_as_photo = True
+        if msg is None:
+            msg = await self._send_group_message_safe(text)
         pinned = await self._pin_safe(chat_id, msg.message_id) if should_pin else False
         self.state.set_active_post(
             "major",
@@ -667,6 +824,7 @@ class DotaBotApp:
                 "bullets": bullets,
                 "events": [_compact_event(e) for e in events[-_ACTIVE_EVENTS_LIMIT:]],
                 "pinned": pinned,
+                "is_photo": sent_as_photo,
             },
         )
         self._record_editorial_post(topic_key, headline, bullets or _fallback_bullets(events), now)
@@ -777,6 +935,7 @@ class DotaBotApp:
         document: FSInputFile,
         caption: str,
         reply_markup: InlineKeyboardMarkup,
+        disable_notification: bool = False,
     ) -> Message:
         try:
             return await self.bot.send_document(
@@ -784,6 +943,7 @@ class DotaBotApp:
                 document=document,
                 caption=caption,
                 reply_markup=reply_markup,
+                disable_notification=disable_notification,
             )
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after + 1)
@@ -792,6 +952,7 @@ class DotaBotApp:
                 document=document,
                 caption=caption,
                 reply_markup=reply_markup,
+                disable_notification=disable_notification,
             )
 
     async def process_and_send_patch(
@@ -856,6 +1017,15 @@ class DotaBotApp:
         )
         tg_pages, tg_total = await self.telegraph.publish_patch(session, translated, self.assets)
 
+        tg_url_buttons: list[tuple[str, str]] = []
+        if tg_pages:
+            if len(tg_pages) == 1:
+                tg_url_buttons = [("📖 Открыть в Telegraph", tg_pages[0][1])]
+            else:
+                tg_url_buttons = [
+                    (f"📖 Telegraph ({idx}/{len(tg_pages)})", u) for idx, (_, u) in enumerate(tg_pages[:4], 1)
+                ]
+
         tg_links_block = ""
         if tg_pages:
             links = [f'• <a href="{html.escape(u, quote=True)}">{html.escape(t)}</a>' for t, u in tg_pages]
@@ -874,7 +1044,7 @@ class DotaBotApp:
                 try:
                     await article_msg.edit_text(
                         final_article,
-                        reply_markup=self.build_feedback_keyboard(msg_key),
+                        reply_markup=self.build_feedback_keyboard(msg_key, url_buttons=tg_url_buttons or None),
                         disable_web_page_preview=True,
                     )
                 except Exception:
@@ -901,7 +1071,18 @@ class DotaBotApp:
                 chat_id=target_chat_id,
                 document=FSInputFile(html_path),
                 caption=caption,
-                reply_markup=self.build_feedback_keyboard(msg_key),
+                reply_markup=self.build_feedback_keyboard(msg_key, url_buttons=tg_url_buttons or None),
+            )
+        if tg_pages and len(tg_pages) == tg_total:
+            self.state.save_patch_library_entry(
+                patch_number=patch.patch_number,
+                patch_name=patch.patch_name,
+                badge=badge_en,
+                heroes_count=heroes_cnt,
+                items_count=items_cnt,
+                telegraph_pages=tg_pages,
+                html_path=str(html_path),
+                updated_at=time.time(),
             )
         if pin:
             await self._pin_safe(target_chat_id, doc_msg.message_id)
@@ -930,18 +1111,12 @@ class DotaBotApp:
         target_chat_id: str | int,
         pin: bool = True,
     ) -> Path:
+        banner_url = ""
+        tg_url: str | None = None
         if len(items) == 1:
             item = items[0]
+            banner_url = str(getattr(item, "image_url", "") or "").strip()
             tr = await self.translator.translate_news_event(session, item.title, item.contents)
-            html_path = self.renderer.render_news(
-                gid=item.gid,
-                title_ru=tr["title_ru"],
-                subtitle_ru=tr["subtitle_ru"],
-                body_html_ru=tr["body_html_ru"],
-                source_url=item.url,
-                timestamp=item.date,
-                slug_hint=item.title,
-            )
             tg_url = await self.telegraph.publish_news(
                 session,
                 title_ru=tr["title_ru"],
@@ -965,6 +1140,8 @@ class DotaBotApp:
         else:
             translated_parts: list[dict[str, str]] = []
             for item in items:
+                if not banner_url and getattr(item, "image_url", ""):
+                    banner_url = str(item.image_url).strip()
                 tr = await self.translator.translate_news_event(session, item.title, item.contents)
                 safe_url = item.url if item.url.strip().lower().startswith(("http://", "https://")) else "https://www.dota2.com/news"
                 translated_parts.append({**tr, "url": safe_url})
@@ -977,18 +1154,17 @@ class DotaBotApp:
             )
             digest_gid = f"digest_{items[0].gid}_{len(items)}"
             digest_title = f"Дайджест обновлений Dota 2 ({len(items)} новостей)"
-            html_path = self.renderer.render_news(
-                gid=digest_gid,
+            tg_url = await self.telegraph.publish_news(
+                session,
                 title_ru=digest_title,
                 subtitle_ru="Сводка всех новых официальных анонсов и событий",
                 body_html_ru=combined_body,
                 source_url=translated_parts[-1]["url"],
-                timestamp=items[-1].date,
-                slug_hint=f"dota2_digest_{items[-1].title}",
             )
 
             title_html = f"📣 <b>БОЛЬШОЕ ОБНОВЛЕНИЕ DOTA 2 ({len(items)} НОВОСТЕЙ)</b>\n\n"
-            route_info = f"\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else ""
+            tg_line = f'\n📖 <a href="{html.escape(tg_url, quote=True)}">Читать в Telegraph (Instant View)</a>' if tg_url else ""
+            route_info = f"{tg_line}\nМодель: <code>{html.escape(self.translator.last_used_route[:80])}</code>" if self.translator.last_used_route else tg_line
             raw_budget = max(80, 820 - len(title_html) - len(route_info))
             per_item = max(40, raw_budget // len(translated_parts))
             bullets = []
@@ -1005,6 +1181,18 @@ class DotaBotApp:
                 body_preview = "\n".join(bullets)
             caption = f"{title_html}<blockquote expandable>{body_preview}</blockquote>{route_info}"
             msg_key = digest_gid
+
+        news_url_buttons = [("📖 Открыть в Telegraph", tg_url)] if tg_url else None
+        keyboard = self.build_feedback_keyboard(msg_key, url_buttons=news_url_buttons)
+
+        photo_msg: Message | None = None
+        if banner_url:
+            photo_msg = await self._send_photo_safe(
+                chat_id=target_chat_id,
+                photo_url=banner_url,
+                caption=caption,
+                reply_markup=keyboard,
+            )
 
         async with self._file_lock:
             if len(items) == 1:
@@ -1027,14 +1215,31 @@ class DotaBotApp:
                     timestamp=items[-1].date,
                     slug_hint=f"dota2_digest_{items[-1].title}",
                 )
-            msg = await self._send_document_safe(
-                chat_id=target_chat_id,
-                document=FSInputFile(html_path),
-                caption=caption,
-                reply_markup=self.build_feedback_keyboard(msg_key),
-            )
+            if photo_msg is not None:
+                # Banner card already delivered the rich summary + Telegraph button; attach HTML quietly
+                doc_caption = "📄 <b>HTML-версия новости (RU)</b>"
+                try:
+                    await self._send_document_safe(
+                        chat_id=target_chat_id,
+                        document=FSInputFile(html_path),
+                        caption=doc_caption,
+                        reply_markup=InlineKeyboardMarkup(
+                            inline_keyboard=[[InlineKeyboardButton(text="📖 Открыть в Telegraph", url=tg_url)]]
+                        ) if tg_url else self.build_feedback_keyboard(msg_key),
+                        disable_notification=True,
+                    )
+                except Exception as exc:
+                    logger.warning("Supplementary HTML document send failed (banner card already delivered): %s", exc)
+                primary_msg = photo_msg
+            else:
+                primary_msg = await self._send_document_safe(
+                    chat_id=target_chat_id,
+                    document=FSInputFile(html_path),
+                    caption=caption,
+                    reply_markup=keyboard,
+                )
         if pin:
-            await self._pin_safe(target_chat_id, msg.message_id)
+            await self._pin_safe(target_chat_id, primary_msg.message_id)
         if str(target_chat_id) == str(self.settings.telegram_chat_id):
             if len(items) == 1:
                 news_topic = f"news_{_slugify(item.gid or item.title)}"
@@ -1120,6 +1325,7 @@ class DotaBotApp:
             "/check_now — проверить обновления прямо сейчас\n"
             "/brain_flush — (админ) немедленно отдать очередь событий LLM-редактору\n"
             "/patch [версия] — перевести и сгенерировать HTML для патча (например <code>/patch 7.42a</code>)\n"
+            "/patches — библиотека уже переведённых патчей с кнопками Telegraph\n"
             "/news [число] — перевести и опубликовать последние новости с сайта Dota 2 (например <code>/news 2</code>)"
         )
 
@@ -1232,18 +1438,122 @@ class DotaBotApp:
             logger.exception("Failed /check_now command: %s", exc)
             await message.answer("❌ Ошибка при проверке обновлений, попробуй позже.")
 
-    async def cmd_patch(self, message: Message, command: CommandObject) -> None:
-        remaining = self._check_cooldown(message, "patch")
-        if remaining > 0:
-            await message.answer(f"⏳ Подожди ещё <b>{remaining} сек.</b> перед повторным вызовом <code>/patch</code>.")
+    async def cmd_patches(self, message: Message) -> None:
+        """Show library of already translated patches with direct Telegraph Instant View buttons."""
+        entries = self.state.list_patch_library(limit=15)
+        if not entries:
+            await message.answer(
+                "📚 <b>БИБЛИОТЕКА ПАТЧЕЙ ПУСТА</b>\n\n"
+                "Пока нет сохранённых переводов. Напиши <code>/patch</code>, чтобы перевести актуальный патч — "
+                "он сразу появится здесь с кнопкой «📖 Открыть в Telegraph»."
+            )
             return
+
+        lines = ["📚 <b>БИБЛИОТЕКА ГОТОВЫХ ПАТЧЕЙ DOTA 2</b>", "━━━━━━━━━━━━━━━━━━━━"]
+        btn_rows: list[list[InlineKeyboardButton]] = []
+        row_buf: list[InlineKeyboardButton] = []
+
+        for entry in entries:
+            p_name = str(entry.get("patch_name") or entry.get("patch_number") or "?")
+            badge = str(entry.get("badge") or "").strip()
+            heroes_c = int(entry.get("heroes_count", 0))
+            items_c = int(entry.get("items_count", 0))
+            pages = [p for p in (entry.get("telegraph_pages") or []) if isinstance(p, dict) and p.get("url")]
+            badge_tag = f"[{html.escape(badge)}] " if badge else ""
+            valid_pages = [
+                p for p in pages if str(p.get("url", "")).lower().startswith(("http://", "https://"))
+            ]
+            parts_links = ""
+            if len(valid_pages) > 1:
+                p_links = " · ".join(
+                    f'<a href="{html.escape(str(p["url"]), quote=True)}">ч.{idx}</a>'
+                    for idx, p in enumerate(valid_pages[:6], 1)
+                )
+                parts_links = f" ({p_links})"
+            lines.append(
+                f"• {badge_tag}<b>Патч {html.escape(p_name.upper())}</b> "
+                f"— героев: {heroes_c}, предметов: {items_c}{parts_links}"
+            )
+            if valid_pages:
+                first_url = str(valid_pages[0]["url"])
+                row_buf.append(
+                    InlineKeyboardButton(
+                        text=f"📖 Патч {p_name}"[:48],
+                        url=first_url,
+                    )
+                )
+                if len(row_buf) == 2:
+                    btn_rows.append(row_buf)
+                    row_buf = []
+        if row_buf:
+            btn_rows.append(row_buf)
+
+        lines.append("\n<i>Нажми на кнопку ниже, чтобы мгновенно открыть полный перевод в Telegraph!</i>")
+        kb = InlineKeyboardMarkup(inline_keyboard=btn_rows) if btn_rows else None
+        await message.answer("\n".join(lines), reply_markup=kb, disable_web_page_preview=True)
+
+    async def cmd_patch(self, message: Message, command: CommandObject) -> None:
+        raw_args = (command.args or "").strip().split()
+        force_retranslate = False
+        if raw_args and raw_args[-1].lower() == "force" and self._is_admin(message):
+            force_retranslate = True
+            raw_args = raw_args[:-1]
+        requested_ver = " ".join(raw_args).strip()
+
         assert self._http_session is not None
         try:
-            version = (command.args or "").strip()
+            version = requested_ver
             if not version:
                 version = await self.dota_monitor.get_latest_patch_version(self._http_session) or ""
             if not version:
                 await message.answer("Не удалось определить версию патча.")
+                return
+
+            # Serve cached translation from patch_library instantly without LLM spend or cooldown!
+            if not force_retranslate:
+                cached = self.state.get_patch_library_entry(version)
+                if cached and cached.get("telegraph_pages"):
+                    pages = [
+                        (str(p.get("title", f"Патч {version}")), str(p["url"]))
+                        for p in cached["telegraph_pages"]
+                        if isinstance(p, dict) and p.get("url")
+                    ]
+                    if pages:
+                        p_name = html.escape(str(cached.get("patch_name") or version).upper())
+                        badge = html.escape(str(cached.get("badge") or "PATCH"))
+                        h_cnt = int(cached.get("heroes_count", 0))
+                        i_cnt = int(cached.get("items_count", 0))
+                        links = "\n".join(
+                            f'• <a href="{html.escape(u, quote=True)}">{html.escape(t[:100])}</a>' for t, u in pages[:10]
+                        )
+                        url_btns = (
+                            [("📖 Открыть в Telegraph", pages[0][1])]
+                            if len(pages) == 1
+                            else [(f"📖 Telegraph ({idx}/{len(pages)})", u) for idx, (_, u) in enumerate(pages[:4], 1)]
+                        )
+                        msg_key = f"patch_{cached.get('patch_number', version)}"
+                        card = (
+                            f"📜 <b>{badge} · ПАТЧ {p_name} (ИЗ БИБЛИОТЕКИ)</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━\n"
+                            f"<blockquote>Изменено героев: <b>{h_cnt}</b> · предметов: <b>{i_cnt}</b></blockquote>\n\n"
+                            f"📖 <b>Полный патч в Telegraph (Instant View):</b>\n{links}"
+                        )
+                        html_path_str = str(cached.get("html_path", "") or "")
+                        kb = self.build_feedback_keyboard(msg_key, url_buttons=url_btns)
+                        if html_path_str and Path(html_path_str).exists() and len(card) <= 1024:
+                            await self._send_document_safe(
+                                chat_id=message.chat.id,
+                                document=FSInputFile(Path(html_path_str)),
+                                caption=card,
+                                reply_markup=kb,
+                            )
+                        else:
+                            await message.answer(card, reply_markup=kb, disable_web_page_preview=True)
+                        return
+
+            remaining = self._check_cooldown(message, "patch")
+            if remaining > 0:
+                await message.answer(f"⏳ Подожди ещё <b>{remaining} сек.</b> перед повторным вызовом <code>/patch</code>.")
                 return
 
             patch = await self.dota_monitor.fetch_patch_details(self._http_session, version)
