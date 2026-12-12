@@ -11,11 +11,27 @@ from bot.state import StateStore
 
 logger = logging.getLogger(__name__)
 
+MAJOR_FILES_MIN_THRESHOLD = 50
+
 MAJOR_FILE_MARKERS = (
     "npc_heroes",
     "npc_abilities",
     "items.txt",
     "patchnotes",
+)
+
+GAMEPLAY_UI_PATH_MARKERS = (
+    "scripts/",
+    "panorama/",
+    "dota_addons/",
+    "dota2_heroes/",
+    "dota2_abilities/",
+    "dota2_items/",
+)
+
+_NEW_ACT_OR_EVENT_RE = re.compile(
+    r"(?:^|[/_\-.])(?:act[_-]?\d+|crownfall|comic)(?:[/_\-.]|$)",
+    re.IGNORECASE,
 )
 
 IGNORED_APP_MARKERS = (
@@ -92,6 +108,17 @@ _LANG_SUFFIX_RE = re.compile(
     r"_(?:" + "|".join(LOCALIZATION_LANGUAGES) + r")\.(?:txt|json)$",
     re.IGNORECASE,
 )
+NON_ENGLISH_LOCALIZATION_LANGUAGES = tuple(
+    lang for lang in LOCALIZATION_LANGUAGES if lang != "english"
+)
+_NON_ENGLISH_LANG_SUFFIX_RE = re.compile(
+    r"_(?:" + "|".join(NON_ENGLISH_LOCALIZATION_LANGUAGES) + r")\.(?:txt|json)$",
+    re.IGNORECASE,
+)
+_NON_ENGLISH_MSG_RE = re.compile(
+    r"_(?:" + "|".join(NON_ENGLISH_LOCALIZATION_LANGUAGES) + r")(?:\.(?:txt|json))?$",
+    re.IGNORECASE,
+)
 _LANG_DIR_SET = frozenset(LOCALIZATION_LANGUAGES)
 _NON_ENGLISH_LANG_DIR_SET = _LANG_DIR_SET - {"english"}
 _STEAM_APP_FILE_RE = re.compile(r"^(\d+)\s*-\s*")
@@ -134,6 +161,23 @@ class RepoChange:
     major_reason: str = ""
     category_tag: str = "#dota2_update"
 
+    def to_event_dict(self) -> dict[str, Any]:
+        """Convert commit into the unified event dictionary consumed by the LLM Editorial Brain."""
+        first_line = next((ln.strip() for ln in self.message.splitlines() if ln.strip()), "")
+        title = first_line[:120] if first_line else self.short_sha
+        parts = [p for p in (self.message, self.diff_summary, self.diff_snippet) if p]
+        return {
+            "source": f"github:{self.repo}",
+            "id": self.sha,
+            "title": title,
+            "text": "\n".join(parts),
+            "url": self.html_url,
+            "files_changed": self.files_changed,
+            "is_major_hint": self.is_major,
+            "hint_reason": self.major_reason,
+            "published_at": self.committed_at,
+        }
+
 
 def _is_noise_file(filename: str) -> bool:
     """Return True for auto-generated history/binary-signature noise files."""
@@ -154,6 +198,17 @@ def _is_localization_file(filename: str) -> bool:
     return False
 
 
+def _is_non_english_localization_file(filename: str) -> bool:
+    """Return True for non-English translation/localization files (e.g. _thai.json, _spanish.json)."""
+    fn = filename.lower().replace("\\", "/")
+    if _NON_ENGLISH_LANG_SUFFIX_RE.search(fn):
+        return True
+    parts = [p for p in fn.split("/") if p]
+    if any(part in _NON_ENGLISH_LANG_DIR_SET for part in parts[:-1]):
+        return True
+    return False
+
+
 def _is_binary_dump_file(filename: str) -> bool:
     """Return True for routine binary/symbol dump files in client builds."""
     fn = filename.lower().replace("\\", "/")
@@ -162,6 +217,20 @@ def _is_binary_dump_file(filename: str) -> bool:
     if any(marker in fn for marker in BINARY_DIR_MARKERS):
         return True
     return False
+
+
+def _is_gameplay_or_ui_file(filename: str) -> bool:
+    """Return True for meaningful gameplay, script, or Panorama UI files."""
+    fn = filename.lower().replace("\\", "/")
+    if (
+        not fn
+        or _is_noise_file(fn)
+        or _is_localization_file(fn)
+        or _is_binary_dump_file(fn)
+        or _is_ignored_file(fn)
+    ):
+        return False
+    return any(marker in fn for marker in GAMEPLAY_UI_PATH_MARKERS)
 
 
 def _is_ignored_file(filename: str) -> bool:
@@ -187,17 +256,22 @@ def _is_ignored_file(filename: str) -> bool:
 
 
 def _is_ignored_commit(files: list[dict[str, Any]], message: str) -> bool:
-    """Skip non-Dota2 and staging commits (e.g., Deadlock, TF2, Dota 2 Staging)."""
-    non_history = [
-        f.get("filename", "")
-        for f in files
-        if f.get("filename") and not _is_noise_file(f.get("filename", ""))
-    ]
-    if non_history:
-        return all(_is_ignored_file(fn) for fn in non_history)
+    """Skip non-Dota2/staging commits, pure _HISTORY_/noise commits, and non-English localization-only commits."""
+    named_files = [f.get("filename", "") for f in files if f.get("filename")]
+    if named_files:
+        non_noise = [fn for fn in named_files if not _is_noise_file(fn)]
+        if not non_noise:
+            return True
+        if all(_is_ignored_file(fn) or _is_non_english_localization_file(fn) for fn in non_noise):
+            return True
+        return False
 
-    msg_l = message.lower()
+    msg_l = message.lower().strip()
     if any(m in msg_l for m in IGNORED_APP_MARKERS):
+        return True
+    if "_history_" in msg_l:
+        return True
+    if _NON_ENGLISH_MSG_RE.search(msg_l):
         return True
     app_match = re.search(r"(?:^|\b)(\d+)\s*-\s*", msg_l)
     if app_match and app_match.group(1) not in ALLOWED_STEAM_APP_IDS:
@@ -307,9 +381,9 @@ def classify_commit(
     repo: str,
     message: str,
     files: list[dict[str, Any]],
-    files_threshold: int,
+    files_threshold: int = MAJOR_FILES_MIN_THRESHOLD,
 ) -> tuple[bool, str, str]:
-    """Determine whether a GitHub commit is MAJOR, why, and its category tag."""
+    """Determine whether a GitHub commit is strictly MAJOR, why, and its category tag."""
     meaningful_files = [
         f for f in files
         if f.get("filename") and not _is_noise_file(f.get("filename", ""))
@@ -321,7 +395,11 @@ def classify_commit(
         tag = "#dota2_client"
     elif "dota2_news" in msg_lower or any("dota2_news" in fn for fn in file_names):
         tag = "#dota2_news"
-    elif "steam_api" in msg_lower or "app_info" in msg_lower:
+    elif (
+        "steam_api" in msg_lower
+        or "app_info" in msg_lower
+        or any("steam_api/" in fn or "app_info/" in fn for fn in file_names)
+    ):
         tag = "#steam_api"
     elif "dota2_web" in repo.lower():
         tag = "#dota2_web"
@@ -349,7 +427,7 @@ def classify_commit(
             reason_parts.append(f"{label}: {', '.join(new_abilities[:3])}")
         return True, "; ".join(reason_parts), tag
 
-    # 2. Brand-new English news announcement (not translations like _thai.json)
+    # 2. Brand-new English news announcement or new Act/Event added (never non-English translations)
     is_new_english_news = any(
         fn.endswith("_english.json")
         and f.get("status") == "added"
@@ -359,24 +437,37 @@ def classify_commit(
     if is_new_english_news or "dota2.com/newsentry" in msg_lower:
         return True, "Новая новость Dota 2", tag
 
-    # 3. Substantive (non-localization, non-binary-dump) files
+    is_new_act_or_event = any(
+        f.get("status") == "added"
+        and not _is_non_english_localization_file(fn)
+        and not _is_binary_dump_file(fn)
+        and _NEW_ACT_OR_EVENT_RE.search(fn) is not None
+        for f, fn in zip(meaningful_files, file_names)
+    )
+    if is_new_act_or_event:
+        return True, "Новый акт / событие Dota 2", tag
+
+    # 3. Core gameplay balance files (npc_heroes, npc_abilities, items.txt, patchnotes)
     substantive_files = [
         f for f in meaningful_files
         if not _is_localization_file(f.get("filename", ""))
         and not _is_binary_dump_file(f.get("filename", ""))
+        and not _is_ignored_file(f.get("filename", ""))
     ]
     substantive_names = [f.get("filename", "").lower() for f in substantive_files]
-    substantive_count = len(substantive_files)
 
     for marker in MAJOR_FILE_MARKERS:
         if any(marker in fn for fn in substantive_names):
             return True, f"Затронут игровой файл ({marker})", tag
 
-    if substantive_count >= files_threshold:
-        return True, f"Крупное обновление ({substantive_count} файлов)", tag
-
-    if ("570 - dota 2" in msg_lower or "373310 - dota 2 server" in msg_lower) and substantive_count >= 5:
-        return True, f"Обновление билда клиента/сервера ({substantive_count} файлов)", tag
+    # 4. Large-scale gameplay/scripts/panorama update (>= 50 meaningful files, never routine 20-file noise)
+    effective_threshold = max(files_threshold, MAJOR_FILES_MIN_THRESHOLD)
+    gameplay_ui_files = [
+        f for f in meaningful_files
+        if _is_gameplay_or_ui_file(f.get("filename", ""))
+    ]
+    if len(gameplay_ui_files) >= effective_threshold:
+        return True, f"Крупное обновление ({len(gameplay_ui_files)} игровых файлов)", tag
 
     return False, "", tag
 
@@ -391,7 +482,7 @@ class GitHubMonitor:
         repos: list[str],
         state: StateStore,
         github_token: str = "",
-        major_files_threshold: int = 20,
+        major_files_threshold: int = MAJOR_FILES_MIN_THRESHOLD,
     ) -> None:
         self.repos = repos
         self.state = state

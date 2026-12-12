@@ -1,20 +1,71 @@
 from pathlib import Path
+from unittest.mock import MagicMock
 
-from bot.monitors.github_monitor import _is_ignored_commit, classify_commit, summarize_commit_diff
+import pytest
+
+from bot.monitors.github_monitor import (
+    RepoChange,
+    _is_ignored_commit,
+    classify_commit,
+    summarize_commit_diff,
+)
+from bot.monitors.telegram_channel_monitor import (
+    ChannelPost,
+    TelegramChannelMonitor,
+    parse_telegram_channel_html,
+)
 from bot.state import StateStore
 
 
 def test_classify_commit_major_by_file_count() -> None:
-    files = [{"filename": f"file_{i}.txt"} for i in range(25)]
+    # 25 generic files (old threshold) must NOT be major anymore
+    generic_files = [{"filename": f"file_{i}.txt"} for i in range(25)]
     is_major, reason, tag = classify_commit(
         repo="muk-as/DOTA2_CLIENT",
         message="7011 | 25 files",
-        files=files,
+        files=generic_files,
         files_threshold=20,
     )
-    assert is_major is True
-    assert "25" in reason
+    assert is_major is False
+    assert reason == ""
     assert tag == "#dota2_client"
+
+    # 49 gameplay/scripts/panorama files must NOT be major
+    under_threshold = [
+        {"filename": f"game/dota/scripts/vscripts/mod_{i}.lua"} for i in range(49)
+    ]
+    is_major_49, _, _ = classify_commit(
+        repo="muk-as/DOTA2_CLIENT",
+        message="7028 | 49 files",
+        files=under_threshold,
+        files_threshold=20,
+    )
+    assert is_major_49 is False
+
+    # 60 non-gameplay files (e.g. Protobufs / misc metadata) must NOT be major
+    non_gameplay = [{"filename": f"Protobufs/msg_{i}.proto"} for i in range(60)]
+    is_major_proto, _, _ = classify_commit(
+        repo="muk-as/DOTA2_CLIENT",
+        message="7028 | 60 files",
+        files=non_gameplay,
+        files_threshold=50,
+    )
+    assert is_major_proto is False
+
+    # >= 50 meaningful gameplay/scripts/panorama files IS major
+    gameplay_ui_files = (
+        [{"filename": f"game/dota/scripts/vscripts/ability_{i}.lua"} for i in range(30)]
+        + [{"filename": f"game/dota/panorama/layout/hud_{i}.xml"} for i in range(25)]
+    )
+    is_major_55, reason_55, tag_55 = classify_commit(
+        repo="muk-as/DOTA2_CLIENT",
+        message="7030 | 55 files",
+        files=gameplay_ui_files,
+        files_threshold=50,
+    )
+    assert is_major_55 is True
+    assert "55" in reason_55
+    assert tag_55 == "#dota2_client"
 
 
 def test_classify_commit_major_by_key_file() -> None:
@@ -246,3 +297,310 @@ def test_summarize_commit_diff_ignores_noise_files() -> None:
     ])
     assert "bex.json (новый)" in hero_diff
     assert "_HISTORY_" not in hero_diff
+
+
+def test_ignore_pure_history_and_non_english_localization_commits() -> None:
+    # Pure _HISTORY_* commit -> ignored
+    assert _is_ignored_commit(
+        [{"filename": "dota2_news/_HISTORY_by_date.txt", "status": "modified"}],
+        "dota2_news | 1 file",
+    ) is True
+
+    # Pure rabin/radata/signatures noise commit -> ignored
+    assert _is_ignored_commit(
+        [
+            {"filename": "game/dota/bin/linuxsteamrt64/libclient.so.rabin.txt"},
+            {"filename": "game/dota/bin/win64/client.dll.signatures"},
+        ],
+        "7029 | 2 files",
+    ) is True
+
+    # Pure non-English dota2_news localization commits -> ignored
+    for lang in ("thai", "spanish", "danish", "ukrainian", "schinese", "tchinese", "russian"):
+        assert _is_ignored_commit(
+            [
+                {"filename": f"dota2_news/689775938650507805/689775938650507805_{lang}.json", "status": "added"},
+                {"filename": "dota2_news/_HISTORY_by_date.txt", "status": "modified"},
+            ],
+            "dota2_news | 2 files",
+        ) is True
+
+    # Non-English ability/hero subfolder localization only -> ignored
+    assert _is_ignored_commit(
+        [
+            {"filename": "dota2_abilities/ukrainian/pudge_meat_hook.json", "status": "modified"},
+            {"filename": "dota2_abilities/schinese/pudge_meat_hook.json", "status": "modified"},
+        ],
+        "dota2_abilities | 2 files",
+    ) is True
+
+    # Atom-style message-only non-English localization commit -> ignored
+    assert _is_ignored_commit([], "501689139151766973_thai") is True
+    assert _is_ignored_commit([], "dota2_news/_HISTORY_by_date.txt") is True
+
+    # Mixed commit containing English news + non-English translations -> NOT ignored
+    assert _is_ignored_commit(
+        [
+            {"filename": "dota2_news/999/999_english.json", "status": "added"},
+            {"filename": "dota2_news/999/999_thai.json", "status": "added"},
+        ],
+        "dota2_news | 2 files",
+    ) is False
+
+    # Dota 2 (570) and Dota 2 Server (373310) version ticks -> NOT ignored, but is_major=False
+    tick_files = [
+        {"filename": "steam_api/versions/570 - Dota 2.json", "status": "modified"},
+        {"filename": "steam_api/versions/373310 - Dota 2 Server.json", "status": "modified"},
+        {"filename": "steam_api/app_info/570_depot_1.json", "status": "modified"},
+        {"filename": "steam_api/app_info/570_depot_2.json", "status": "modified"},
+        {"filename": "steam_api/app_info/570_depot_3.json", "status": "modified"},
+        {"filename": "steam_api/app_info/570_depot_4.json", "status": "modified"},
+    ]
+    assert _is_ignored_commit(tick_files, "570 - Dota 2 | 6 files") is False
+    is_major_tick, reason_tick, tag_tick = classify_commit(
+        "muk-as/DOTA2_WEB",
+        "570 - Dota 2 | 6 files",
+        tick_files,
+        files_threshold=50,
+    )
+    assert is_major_tick is False
+    assert reason_tick == ""
+    assert tag_tick == "#steam_api"
+
+
+def test_detect_new_act_as_major_and_repo_change_to_event_dict() -> None:
+    act_files = [
+        {"filename": "game/dota/panorama/layout/events/act_2_map.xml", "status": "added"},
+    ]
+    is_major, reason, _ = classify_commit("muk-as/DOTA2_CLIENT", "7035 | 1 file", act_files, 50)
+    assert is_major is True
+    assert "акт" in reason.lower()
+
+    change = RepoChange(
+        repo="muk-as/DOTA2_CLIENT",
+        sha="abcdef1234567890",
+        short_sha="abcdef1",
+        message="7035 | 1 file",
+        html_url="https://github.com/muk-as/DOTA2_CLIENT/commit/abcdef1234567890",
+        committed_at="2026-12-12T10:00:00Z",
+        files_changed=1,
+        diff_summary="act_2_map.xml (новый)",
+        diff_snippet="[act_2_map.xml] + <Panel id='Act2'/>",
+        is_major=True,
+        major_reason=reason,
+    )
+    ev = change.to_event_dict()
+    assert ev["source"] == "github:muk-as/DOTA2_CLIENT"
+    assert ev["id"] == "abcdef1234567890"
+    assert ev["is_major_hint"] is True
+    assert ev["hint_reason"] == reason
+    assert "act_2_map.xml" in ev["text"]
+
+
+SAMPLE_DATAVPK_HTML = """
+<!DOCTYPE html>
+<html><body>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message service_message js-widget_message" data-post="DataVPK/190">
+    <div class="tgme_widget_message_service_date">December 10</div>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="DataVPK/192">
+    <div class="tgme_widget_message_bubble">
+      <a class="tgme_widget_message_reply" href="https://t.me/DataVPK/185">
+        <div class="tgme_widget_message_text js-message_reply_text" dir="auto">Quoted text must not leak!</div>
+      </a>
+      <div class="tgme_widget_message_text js-message_text" dir="auto">👳 DataVPK | DataVPK.com</div>
+      <div class="tgme_widget_message_footer">
+        <a class="tgme_widget_message_date" href="https://t.me/DataVPK/192">
+          <time datetime="2026-12-10T02:41:35+00:00" class="time">02:41</time>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="DataVPK/194">
+    <div class="tgme_widget_message_bubble">
+      <div class="tgme_widget_message_photo_wrap"></div>
+      <div class="tgme_widget_message_footer">
+        <a class="tgme_widget_message_date" href="https://t.me/DataVPK/194">
+          <time datetime="2026-12-10T12:40:37+00:00" class="time">12:40</time>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="DataVPK/195">
+    <div class="tgme_widget_message_bubble">
+      <div class="tgme_widget_message_text js-message_text" dir="auto"><div class="tgme_widget_message_text js-message_text" dir="auto">По всей видимости сет для ЦМ &quot;prototype&quot; использовался для Bex</div></div>
+      <div class="tgme_widget_message_footer">
+        <a class="tgme_widget_message_date" href="https://t.me/DataVPK/195">
+          <time datetime="2026-12-10T13:25:32+00:00" class="time">13:25</time>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="DataVPK/197">
+    <div class="tgme_widget_message_bubble">
+      <a class="tgme_widget_message_reply" href="https://t.me/DataVPK/186">
+        <div class="tgme_widget_message_text js-message_reply_text" dir="auto">Old replied message</div>
+      </a>
+      <div class="tgme_widget_message_text js-message_text" dir="auto"><b>БАЛАНСНЫЙ ПАТЧ ДЛЯ БАЛАГАНА БЕЗУМИЯ</b><br/><br/><tg-emoji emoji-id="1"><i class="emoji"><b>🚇</b></i></tg-emoji> <b>Dota 2</b>: <code>7026 → 7028</code><br/><blockquote>1. <b>Rod of Atos</b> и <b>Gleipnir</b> наносят урон при касте.<br/>2. Prince&#39;s Knife работает как Mage Slayer.</blockquote></div>
+      <div class="tgme_widget_message_footer">
+        <a class="tgme_widget_message_date" href="https://t.me/DataVPK/197">
+          <time datetime="2026-12-11T22:12:02+00:00" class="time">22:12</time>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>
+"""
+
+SAMPLE_DATAVPKCHANGES_HTML = """
+<!DOCTYPE html>
+<html><body>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="DataVPKchanges/563">
+    <div class="tgme_widget_message_bubble">
+      <div class="tgme_widget_message_text js-message_text" dir="auto"><b>НОВЫЙ ПАТЧ - 174 МБ</b><br/><br/><b>Dota 2</b>: <code>7028 → 7029</code></div>
+      <div class="tgme_widget_message_footer">
+        <a class="tgme_widget_message_date" href="https://t.me/DataVPKchanges/563">
+          <time datetime="2026-12-12T00:10:46+00:00" class="time">00:10</time>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message js-widget_message" data-post="DataVPKchanges/564">
+    <div class="tgme_widget_message_bubble">
+      <div class="tgme_widget_message_text js-message_text" dir="auto"><b>7029 загружен на DATA.VPK</b><br/><br/>&nbsp;&nbsp;&nbsp;&nbsp;Локализация: 74<br/>&nbsp;&nbsp;&nbsp;&nbsp;Изменения в Коде: 22</div>
+      <div class="tgme_widget_message_footer">
+        <a class="tgme_widget_message_date" href="https://t.me/DataVPKchanges/564">
+          <time datetime="2026-12-12T00:12:44+00:00" class="time">00:12</time>
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>
+"""
+
+
+def test_parse_telegram_channel_html_real_structure() -> None:
+    posts, max_id = parse_telegram_channel_html(SAMPLE_DATAVPK_HTML, "DataVPK")
+    assert max_id == 197
+    # Service (#190), watermark-only (#192), media-only (#194) skipped -> only #195 and #197
+    assert [p.post_id for p in posts] == [195, 197]
+
+    p195 = posts[0]
+    assert p195.url == "https://t.me/DataVPK/195"
+    assert p195.published_at == "2026-12-10T13:25:32+00:00"
+    assert p195.text == 'По всей видимости сет для ЦМ "prototype" использовался для Bex'
+    assert p195.is_major_hint is False
+
+    p197 = posts[1]
+    assert p197.url == "https://t.me/DataVPK/197"
+    assert p197.published_at == "2026-12-11T22:12:02+00:00"
+    assert "Old replied message" not in p197.text
+    assert "БАЛАНСНЫЙ ПАТЧ ДЛЯ БАЛАГАНА БЕЗУМИЯ" in p197.text
+    assert "Prince's Knife" in p197.text
+    assert "\n" in p197.text
+    assert p197.is_major_hint is True
+
+    ev = p197.to_event_dict()
+    assert ev["source"] == "telegram:DataVPK"
+    assert ev["id"] == "197"
+    assert ev["url"] == "https://t.me/DataVPK/197"
+    assert ev["files_changed"] == 0
+    assert ev["is_major_hint"] is True
+
+    changes_posts, changes_max = parse_telegram_channel_html(SAMPLE_DATAVPKCHANGES_HTML, "DataVPKchanges")
+    assert changes_max == 564
+    assert [p.post_id for p in changes_posts] == [563, 564]
+    assert all(p.is_major_hint is False for p in changes_posts)
+    assert "\xa0" not in changes_posts[1].text
+    assert "Локализация: 74\nИзменения в Коде: 22" in changes_posts[1].text
+
+
+class _FakeResponse:
+    def __init__(self, status: int, text: str) -> None:
+        self.status = status
+        self._text = text
+
+    async def text(self) -> str:
+        return self._text
+
+    async def __aenter__(self) -> "_FakeResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_telegram_channel_monitor_seed_poll_and_manual_ack(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    monitor = TelegramChannelMonitor(["DataVPK", "DataVPKchanges"], store)
+
+    pages = {
+        "https://t.me/s/DataVPK": SAMPLE_DATAVPK_HTML,
+        "https://t.me/s/DataVPKchanges": SAMPLE_DATAVPKCHANGES_HTML,
+    }
+    session = MagicMock()
+    session.get.side_effect = lambda url, **kwargs: _FakeResponse(200, pages[url])
+
+    # First run seeds latest post_id without flooding
+    initial = await monitor.poll(session)
+    assert initial == []
+    assert monitor.get_last_channel_post("DataVPK") == 197
+    assert monitor.get_last_channel_post("DataVPKchanges") == 564
+
+    # Verify persistence across reload
+    reloaded = StateStore(tmp_path / "state.json")
+    monitor2 = TelegramChannelMonitor(["DataVPK", "DataVPKchanges"], reloaded)
+    assert monitor2.get_last_channel_post("DataVPK") == 197
+
+    # Simulate two new posts arriving on DataVPK (out of order in HTML to verify sorting)
+    pages["https://t.me/s/DataVPK"] = SAMPLE_DATAVPK_HTML.replace(
+        "</body></html>",
+        """
+        <div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="DataVPK/199">
+          <div class="tgme_widget_message_text js-message_text">Second new post</div>
+          <time datetime="2026-12-12T12:05:00+00:00"></time>
+        </div></div>
+        <div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="DataVPK/198">
+          <div class="tgme_widget_message_text js-message_text">First new post</div>
+          <time datetime="2026-12-12T12:00:00+00:00"></time>
+        </div></div>
+        </body></html>
+        """,
+    )
+
+    unseen = await monitor2.poll(session)
+    assert isinstance(unseen[0], ChannelPost)
+    assert [(p.channel, p.post_id) for p in unseen] == [("DataVPK", 198), ("DataVPK", 199)]
+    # State MUST NOT advance before caller acknowledges!
+    assert monitor2.get_last_channel_post("DataVPK") == 197
+
+    # Polling again without ack returns the same posts
+    unseen_again = await monitor2.poll(session)
+    assert [p.post_id for p in unseen_again] == [198, 199]
+
+    # Acknowledge post 198 -> only 199 remains
+    monitor2.ack_channel_post("DataVPK", 198)
+    assert monitor2.get_last_channel_post("DataVPK") == 198
+    remaining = await monitor2.poll(session)
+    assert [p.post_id for p in remaining] == [199]
+
+    # Acknowledge post 199, and verify monotonic guard ignores older id
+    monitor2.ack_channel_post("DataVPK", 199)
+    monitor2.ack_channel_post("DataVPK", 195)
+    assert monitor2.get_last_channel_post("DataVPK") == 199
+    assert await monitor2.poll(session) == []
